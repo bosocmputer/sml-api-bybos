@@ -1,0 +1,15 @@
+.git
+.github
+.relay
+.env*
+*.key
+*.pem
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.sql.gz
+node_modules
+tmp
+artifacts
+backups
