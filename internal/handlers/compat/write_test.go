@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -277,4 +278,99 @@ func (r fakeERPLogRow) Scan(dest ...any) error {
 		}
 	}
 	return nil
+}
+
+func TestNormalizeAndValidateRejectsCashSaleInvoicesButAllowsCashOrders(t *testing.T) {
+	basePayload := func(itemKey string, inquiryType int) *docPayload {
+		item := docItem{ItemCode: "BF00002", UnitCode: "ชิ้น", Qty: 1, Price: 100}
+		p := &docPayload{
+			DocNo: "BF-DOC-1", DocDate: "2026-11-20", DocTime: "10:00",
+			DocFormatCode: "SI", CustCode: "AR00001", InquiryType: inquiryType,
+		}
+		if itemKey == "details" {
+			p.Details = []docItem{item}
+		} else {
+			p.Items = []docItem{item}
+		}
+		return p
+	}
+
+	for _, inquiryType := range []int{1, 3} {
+		p := basePayload("details", inquiryType)
+		err := normalizeAndValidate(p, p.Details, routeSaleInvoice)
+		if err == nil || !strings.Contains(err.Error(), "cash sale") || !strings.Contains(err.Error(), "cb_trans") {
+			t.Fatalf("sale invoice inquiry_type=%d error=%v, want fail-closed cb_trans message", inquiryType, err)
+		}
+	}
+
+	for _, inquiryType := range []int{0, 2} {
+		p := basePayload("details", inquiryType)
+		if err := normalizeAndValidate(p, p.Details, routeSaleInvoice); err != nil {
+			t.Fatalf("sale invoice inquiry_type=%d unexpectedly blocked: %v", inquiryType, err)
+		}
+	}
+
+	for _, inquiryType := range []int{1, 3} {
+		so := basePayload("items", inquiryType)
+		so.DocFormatCode = "SO"
+		if err := normalizeAndValidate(so, so.Items, routeSaleOrder); err != nil {
+			t.Fatalf("sale order inquiry_type=%d must remain allowed: %v", inquiryType, err)
+		}
+		po := basePayload("items", inquiryType)
+		po.DocFormatCode = "PO"
+		if err := normalizeAndValidate(po, po.Items, routePurchaseOrder); err != nil {
+			t.Fatalf("purchase order inquiry_type=%d must remain allowed: %v", inquiryType, err)
+		}
+	}
+}
+
+func TestDetailRefFieldsAndBuildDocumentDetailInsert(t *testing.T) {
+	refDoc, refRow, refType := detailRefFields(docItem{ItemCode: "A"})
+	if refDoc != "" || refRow != -1 || refType != 0 {
+		t.Fatalf("default detailRefFields=(%q,%d,%d), want (\"\",-1,0)", refDoc, refRow, refType)
+	}
+
+	refDoc, refRow, refType = detailRefFields(docItem{RefDocNo: " BF-SO-1 ", RefLineNumber: 2})
+	if refDoc != "BF-SO-1" || refRow != 2 || refType != 0 {
+		t.Fatalf("fallback RefLineNumber detailRefFields=(%q,%d,%d), want (\"BF-SO-1\",2,0)", refDoc, refRow, refType)
+	}
+
+	explicitRow := 7
+	refDoc, refRow, refType = detailRefFields(docItem{RefDocNo: "BF-SO-1", RefLineNumber: 2, RefRow: &explicitRow, DocRefType: 1})
+	if refDoc != "BF-SO-1" || refRow != 7 || refType != 1 {
+		t.Fatalf("explicit RefRow detailRefFields=(%q,%d,%d), want (\"BF-SO-1\",7,1)", refDoc, refRow, refType)
+	}
+
+	docDate := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	p := docPayload{DocNo: "BF-INV-1", DocTime: "10:00", CustCode: "AR-1", BranchCode: "000"}
+	prepared := preparedDocItem{
+		docItem: docItem{
+			ItemCode: "SVC-1", ItemName: "Service", UnitCode: "งาน", LineNumber: 0,
+			Qty: 1, Price: 100, RefDocNo: "BF-SO-1", RefLineNumber: 3, DocRefType: 2,
+		},
+		ItemType: 1,
+	}
+	sqlStr, args := buildDocumentDetailInsert(routeSaleInvoice, docDate, p, 0, prepared)
+	if !strings.Contains(sqlStr, "ref_doc_no, ref_row, doc_ref_type") || !strings.Contains(sqlStr, "$38,$39,$40") {
+		t.Fatalf("detail insert SQL missing ref columns: %s", sqlStr)
+	}
+	if len(args) != 40 {
+		t.Fatalf("detail insert args=%d want 40", len(args))
+	}
+	if args[30] != 1 {
+		t.Fatalf("item_type arg=%v want 1", args[30])
+	}
+	if args[37] != "BF-SO-1" || args[38] != 3 || args[39] != 2 {
+		t.Fatalf("ref args=%v want [BF-SO-1 3 2]", args[37:40])
+	}
+}
+
+func TestNormalizeInsertedDocumentSyncsItemType(t *testing.T) {
+	tx := &docRefFakeTx{}
+	if err := normalizeInsertedDocument(context.Background(), tx, "BF-INV-1", models.TransFlagSaleInvoice); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "item_type = COALESCE(") {
+		t.Fatalf("normalizeInsertedDocument SQL must sync item_type from ic_inventory: %+v", tx.execCalls)
+	}
 }

@@ -74,9 +74,6 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 	}
 
 	p.ShipmentApplicability = strings.TrimSpace(p.ShipmentApplicability)
-	if p.MarketplacePhysicalGoods && p.ShipmentApplicability != "required" {
-		return fmt.Errorf("marketplace physical-goods documents require shipment_applicability=required")
-	}
 	switch p.ShipmentApplicability {
 	case "required":
 		if p.Shipment == nil {
@@ -101,9 +98,6 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 			}
 		}
 	case "not_applicable":
-		if p.MarketplacePhysicalGoods {
-			return fmt.Errorf("shipment cannot be not_applicable for marketplace physical goods")
-		}
 		if p.Shipment != nil {
 			return fmt.Errorf("shipment must be omitted when shipment_applicability=not_applicable")
 		}
@@ -402,6 +396,13 @@ func canonicalProfileHash(tenant string, p docPayload, items []docItem, route do
 	return hex.EncodeToString(sum[:]), nil
 }
 
+func saleVATRegisterCalc(route docRoute) int {
+	if route.name == routeCreditNote.name {
+		return -1
+	}
+	return 1
+}
+
 func writeProfileRelations(ctx context.Context, tx pgx.Tx, p docPayload, route docRoute, payloadHash string) (int, error) {
 	rows := 0
 	docDate, _ := time.Parse("2006-01-02", p.DocDate)
@@ -411,14 +412,14 @@ func writeProfileRelations(ctx context.Context, tx pgx.Tx, p docPayload, route d
 			doc_date,doc_no,line_number,vat_number,base_caltax_amount,tax_rate,amount,
 			vat_date,trans_type,trans_flag,ar_code,vat_calc,vat_effective_period,vat_effective_year,
 			branch_code,vat_type
-		) SELECT $1,$2,0,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,$13,$14
+		) SELECT $1,$2,0,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15
 		WHERE NOT EXISTS (
 			SELECT 1 FROM gl_journal_vat_sale
-			 WHERE doc_no=$15 AND trans_flag=$16 AND line_number=0
+			 WHERE doc_no=$16 AND trans_flag=$17 AND line_number=0
 		)`,
 			docDate, p.DocNo, p.DocNo, p.TotalBeforeVATDecimal, p.VATRateDecimal,
 			p.TotalVATValueDecimal, docDate, route.transType, route.transFlag, p.CustCode,
-			vatEffectivePeriod, vatEffectiveYear, p.BranchCode, smlSaleVATRegisterType,
+			saleVATRegisterCalc(route), vatEffectivePeriod, vatEffectiveYear, p.BranchCode, smlSaleVATRegisterType,
 			p.DocNo, route.transFlag)
 		if err != nil {
 			return rows, fmt.Errorf("insert VAT profile: %w", err)
@@ -446,14 +447,8 @@ func writeProfileRelations(ctx context.Context, tx pgx.Tx, p docPayload, route d
 		if err != nil {
 			return rows, fmt.Errorf("parse source date for receivable profile: %w", err)
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO ap_ar_trans_detail (
-			trans_type,trans_flag,doc_date,doc_no,line_number,billing_no,billing_date,
-			sum_debt_value,sum_debt_amount,sum_debt_balance,sum_before_vat,bill_type,last_status
-		) SELECT $1,$2,$3,$4,0,$5,$6,$7,$7,$7,$8,1,0
-		WHERE NOT EXISTS (
-			SELECT 1 FROM ap_ar_trans_detail
-			 WHERE doc_no=$9 AND trans_flag=$10 AND line_number=0 AND COALESCE(last_status,0)=0
-		)`, route.transType, route.transFlag, docDate, p.DocNo, p.DocRef, refDate,
+		tag, err := tx.Exec(ctx, `INSERT INTO ap_ar_trans_detail (calc_flag,trans_type,trans_flag,doc_date,doc_no,line_number,billing_no,billing_date,sum_debt_value,sum_debt_balance,sum_debt_amount,final_amount,sum_before_vat,bill_type,last_status) SELECT -1,$1,$2,$3,$4,0,$5,$6,$7,$7,$7,0,$8,1,0 WHERE NOT EXISTS (SELECT 1 FROM ap_ar_trans_detail WHERE doc_no=$9 AND trans_flag=$10 AND line_number=0 AND COALESCE(last_status,0)=0)`,
+			route.transType, route.transFlag, docDate, p.DocNo, p.DocRef, refDate,
 			p.TotalAmountDecimal, p.TotalBeforeVATDecimal, p.DocNo, route.transFlag)
 		if err != nil {
 			return rows, fmt.Errorf("insert credit-note receivable profile: %w", err)
@@ -537,6 +532,10 @@ func buildMainLogData1(p docPayload, route docRoute) string {
 	docDate, _ := time.Parse("2006-01-02", p.DocDate)
 	thaiDate := fmt.Sprintf("%d/%d/%d", docDate.Day(), int(docDate.Month()), docDate.Year()+543)
 	if route.name == routeSaleOrderCancel.name {
+		cancelType := p.CancelType
+		if cancelType == 0 {
+			cancelType = 2
+		}
 		refDate := docDate
 		if parsed, err := time.Parse("2006-01-02", p.DocRefDate); err == nil {
 			refDate = parsed
@@ -553,7 +552,7 @@ func buildMainLogData1(p docPayload, route docRoute) string {
 			`<d t=1 f=user_approve>` + html.EscapeString(p.CreatorCode) + `</d>` +
 			`<d t=5 f=vat_type>` + strconv.Itoa(p.VATType) + `</d>` +
 			`<d t=1 f=user_request>` + html.EscapeString(p.UserRequest) + `</d>` +
-			`<d t=6 f=cancel_type>2</d></top>`
+			`<d t=6 f=cancel_type>` + strconv.Itoa(cancelType) + `</d></top>`
 		return html.EscapeString(xml)
 	}
 	if route.name == routeSaleInvoiceCancel.name || route.name == routeCreditNote.name {
@@ -645,16 +644,20 @@ func buildERPLogDataNew(p docPayload, route docRoute) ([]byte, error) {
 	items := profileRouteItems(p, route)
 	details := make([]map[string]any, 0, len(items))
 	for _, item := range items {
+		refDocNo, refRow, docRefType := "", 0, 0
+		if strings.TrimSpace(item.RefDocNo) != "" {
+			refDocNo, refRow, docRefType = detailRefFields(item)
+		}
 		details = append(details, map[string]any{
 			"barcode": "", "date_expire": nil, "discount": item.DiscountAmountDecimal,
-			"discount_amount": item.DiscountAmountDecimal, "divide_value": "1", "doc_ref_type": 0,
+			"discount_amount": item.DiscountAmountDecimal, "divide_value": "1", "doc_ref_type": docRefType,
 			"hidden_cost_1": "0", "hidden_cost_1_exclude_vat": "0", "is_get_price": item.IsGetPrice,
 			"is_lock_cost": 0, "is_permium": item.IsPremium, "is_serial_number": 0,
 			"item_code": item.ItemCode, "item_code_main": "", "item_name": item.ItemName,
 			"item_type": 0, "line_number": item.LineNumber, "lot_number_1": "", "mfd_date": nil,
 			"mfn_name": "", "price": item.PriceDecimal, "price_exclude_vat": item.PriceExcludeVATDecimal,
 			"price_guid": "", "price_mode": 0, "price_set_ratio": "0", "price_type": 0,
-			"qty": item.QtyDecimal, "ref_doc_no": "", "ref_guid": "", "ref_row": 0,
+			"qty": item.QtyDecimal, "ref_doc_no": refDocNo, "ref_guid": "", "ref_row": refRow,
 			"remark": "", "set_ref_line": "", "set_ref_price": "0", "set_ref_qty": "0",
 			"shelf_code": firstNonEmpty(item.ShelfCode, p.ShelfCode), "stand_value": "1",
 			"sum_amount": item.SumAmountDecimal, "sum_amount_exclude_vat": item.SumAmountExclVATDecimal,
@@ -726,6 +729,10 @@ func buildERPLogDataNew(p docPayload, route docRoute) ([]byte, error) {
 		}
 	}
 	if route.name == routeSaleOrderCancel.name {
+		cancelType := p.CancelType
+		if cancelType == 0 {
+			cancelType = 2
+		}
 		for i, detail := range details {
 			delete(detail, "date_expire")
 			delete(detail, "hidden_cost_1")
@@ -748,7 +755,7 @@ func buildERPLogDataNew(p docPayload, route docRoute) ([]byte, error) {
 				"vat_rate": p.VATRateDecimal,
 			},
 			"screentop": map[string]any{
-				"cancel_type": 2, "cust_code": p.CustCode, "doc_date": p.DocDate,
+				"cancel_type": cancelType, "cust_code": p.CustCode, "doc_date": p.DocDate,
 				"doc_format_code": p.DocFormatCode, "doc_no": p.DocNo, "doc_ref": p.DocRef,
 				"doc_ref_date": p.DocRefDate, "doc_time": p.DocTime, "user_approve": p.CreatorCode,
 				"user_request": p.UserRequest, "vat_type": p.VATType,

@@ -35,11 +35,18 @@ const (
 	sourceDocumentLockWaitSeconds = 3
 )
 
+type tenantERPOptions struct {
+	GLProcessRealtime    int `json:"gl_process_realtime"`
+	InventoryGLPost      int `json:"inventory_gl_post"`
+	DisableICCostProcess int `json:"disable_ic_cost_process"`
+}
+
 type WriteHandler struct {
-	dbm        *db.Manager
-	log        *zap.Logger
-	logCacheMu sync.Mutex
-	logCache   map[string]erpLogCacheEntry
+	dbm            *db.Manager
+	log            *zap.Logger
+	logCacheMu     sync.Mutex
+	logCache       map[string]erpLogCacheEntry
+	loadERPOptions func(context.Context, string) (*tenantERPOptions, error)
 }
 
 func NewWriteHandler(dbm *db.Manager, log *zap.Logger) *WriteHandler {
@@ -105,6 +112,7 @@ type erpLogResult struct {
 
 type docPayload struct {
 	DocumentProfileVersion   string       `json:"document_profile_version"`
+	CancelType               int          `json:"cancel_type,omitempty"`
 	MarketplacePhysicalGoods bool         `json:"marketplace_physical_goods"`
 	ShipmentApplicability    string       `json:"shipment_applicability"`
 	Shipment                 *docShipment `json:"shipment,omitempty"`
@@ -196,6 +204,7 @@ type docItem struct {
 	DocRef                  string  `json:"doc_ref"`
 	RefDocNo                string  `json:"ref_doc_no,omitempty"`
 	RefLineNumber           int     `json:"ref_line_number,omitempty"`
+	RefRow                  *int    `json:"ref_row,omitempty"`
 	DocRefType              int     `json:"doc_ref_type,omitempty"`
 	BranchCode              string  `json:"branch_code,omitempty"`
 	ItemCode                string  `json:"item_code"`
@@ -302,7 +311,7 @@ func salesDocumentProfileRoutes() []string {
 // automation Enable. It is intentionally tenant-independent: authentication
 // still selects the tenant database on each document request.
 func (h *WriteHandler) Capabilities(c *gin.Context) {
-	api.OK(c, gin.H{
+	data := gin.H{
 		"contract_revision": salesProfileContractRevision,
 		"document_profile": gin.H{
 			"versions":            []string{documentProfileV1},
@@ -318,7 +327,52 @@ func (h *WriteHandler) Capabilities(c *gin.Context) {
 			"source_lock_wait_seconds": sourceDocumentLockWaitSeconds,
 		},
 		"correlation_header": middleware.CorrelationIDHeader,
-	})
+	}
+	if tenant := strings.TrimSpace(c.GetString(middleware.TenantKey)); tenant != "" {
+		reqCtx := context.Background()
+		if c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		opts, err := h.fetchTenantERPOptions(reqCtx, tenant)
+		if err != nil {
+			if h.log != nil {
+				h.log.Warn("load_erp_option_failed", zap.String("tenant", tenant), zap.Error(err))
+			}
+		} else if opts != nil {
+			data["gl_process_realtime"] = opts.GLProcessRealtime
+			data["inventory_gl_post"] = opts.InventoryGLPost
+			data["disable_ic_cost_process"] = opts.DisableICCostProcess
+		}
+	}
+	api.OK(c, data)
+}
+
+func (h *WriteHandler) fetchTenantERPOptions(ctx context.Context, tenant string) (*tenantERPOptions, error) {
+	if h == nil || strings.TrimSpace(tenant) == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if h.loadERPOptions != nil {
+		return h.loadERPOptions(ctx, tenant)
+	}
+	if h.dbm == nil {
+		return nil, nil
+	}
+	pool, err := h.dbm.Get(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	var opts tenantERPOptions
+	err = pool.QueryRow(ctx, `SELECT COALESCE(gl_process_realtime,0)::int, COALESCE(inventory_gl_post,0)::int, COALESCE(disable_ic_cost_process,0)::int FROM erp_option LIMIT 1`).Scan(
+		&opts.GLProcessRealtime,
+		&opts.InventoryGLPost,
+		&opts.DisableICCostProcess,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &opts, nil
 }
 
 func (h *WriteHandler) UpdatePurchaseOrderCreditor(c *gin.Context) {
@@ -483,6 +537,9 @@ func normalizeAndValidate(p *docPayload, items []docItem, route docRoute) error 
 	}
 	if p.VATType < 0 || p.VATType > 2 {
 		return fmt.Errorf("vat_type must be 0, 1, or 2")
+	}
+	if route.name == routeSaleInvoice.name && (p.InquiryType == 1 || p.InquiryType == 3) {
+		return fmt.Errorf("inquiry_type %d (cash sale) is not supported: cb_trans cash/bank creation is not implemented", p.InquiryType)
 	}
 	if err := validateProfileText("remark", p.Remark); err != nil {
 		return err
@@ -951,84 +1008,8 @@ func (h *WriteHandler) insertDocument(ctx context.Context, pool txBeginner, tena
 
 	var detailBatch pgx.Batch
 	for i, prepared := range preparedItems {
-		it := prepared.docItem
-		lineNo := it.LineNumber
-		if p.ExpandSetItems || lineNo == 0 {
-			lineNo = i
-		}
-		wh := firstNonEmpty(it.WHCode, p.WHCode)
-		shelf := firstNonEmpty(it.ShelfCode, p.ShelfCode)
-		wh2 := firstNonEmpty(it.WHCode2, wh)
-		shelf2 := firstNonEmpty(it.ShelfCode2, shelf)
-		vatValue := it.TotalVATValue
-		if vatValue == 0 {
-			vatValue = it.VATAmount
-		}
-		sumAmount := it.SumAmount
-		if sumAmount == 0 {
-			sumAmount = round2(it.Qty * it.Price)
-		}
-		sumExc := it.SumAmountExclVAT
-		if sumExc == 0 {
-			sumExc = sumAmount
-		}
-		priceExc := it.PriceExcludeVAT
-		if priceExc == 0 {
-			priceExc = it.Price
-		}
-		docRef := firstNonEmpty(it.DocRef, p.DocRef)
-		isGetPrice := it.IsGetPrice
-		if isGetPrice == 0 {
-			isGetPrice = 1
-		}
-
-		calcFlag := documentDetailCalcFlag(route)
-
-		detailBatch.Queue(`
-			INSERT INTO ic_trans_detail (
-				trans_type, trans_flag, doc_date, doc_no, line_number,
-				cust_code, doc_time, calc_flag, inquiry_type,
-				item_code, item_name, unit_code, is_permium, is_get_price,
-				wh_code, shelf_code, wh_code_2, shelf_code_2,
-				qty, price, price_exclude_vat,
-				discount_amount, discount, total_vat_value,
-				sum_amount, sum_amount_exclude_vat,
-				tax_type, vat_type,
-				doc_ref, branch_code,
-				item_type, ref_guid, set_ref_price, set_ref_qty,
-				item_code_main, set_ref_line, price_set_ratio,
-				last_status
-			) VALUES (
-				$1,$2,$3,$4,$5,
-				$6,$7,$8,$9,
-				$10,$11,$12,$13,$14,
-				$15,$16,$17,$18,
-				$19,$20,$21,
-				$22,$23,$24,
-				$25,$26,
-				$27,$28,
-				$29,$30,
-				$31,$32,$33,$34,
-				$35,$36,$37,
-				0
-			)`,
-			route.transType, route.transFlag, docDate, p.DocNo, lineNo,
-			p.CustCode, p.DocTime, calcFlag, p.InquiryType,
-			strings.TrimSpace(it.ItemCode), it.ItemName, strings.TrimSpace(it.UnitCode), it.IsPremium, isGetPrice,
-			wh, shelf, wh2, shelf2,
-			profileDecimalArg(p.DocumentProfileVersion, it.QtyDecimal, it.Qty),
-			profileDecimalArg(p.DocumentProfileVersion, it.PriceDecimal, it.Price),
-			profileDecimalArg(p.DocumentProfileVersion, it.PriceExcludeVATDecimal, priceExc),
-			profileDecimalArg(p.DocumentProfileVersion, it.DiscountAmountDecimal, it.DiscountAmount),
-			firstNonEmpty(it.DiscountAmountDecimal, fmt.Sprintf("%v", it.DiscountAmount)),
-			profileDecimalArg(p.DocumentProfileVersion, it.VATAmountDecimal, vatValue),
-			profileDecimalArg(p.DocumentProfileVersion, it.SumAmountDecimal, sumAmount),
-			profileDecimalArg(p.DocumentProfileVersion, it.SumAmountExclVATDecimal, sumExc),
-			it.TaxType, p.VATType,
-			docRef, p.BranchCode,
-			prepared.ItemType, prepared.RefGUID, prepared.SetRefPrice, prepared.SetRefQty,
-			prepared.ItemCodeMain, prepared.SetRefLine, prepared.PriceSetRatio,
-		)
+		detailSQL, detailArgs := buildDocumentDetailInsert(route, docDate, p, i, prepared)
+		detailBatch.Queue(detailSQL, detailArgs...)
 	}
 	detailResults := tx.SendBatch(ctx, &detailBatch)
 	for i := range preparedItems {
@@ -1058,6 +1039,104 @@ func (h *WriteHandler) insertDocument(ctx context.Context, pool txBeginner, tena
 	}
 	h.logSetExpansion(tenant, p.DocNo, items, products)
 	return rowsWritten, false, nil
+}
+
+func detailRefFields(it docItem) (string, int, int) {
+	refDocNo := strings.TrimSpace(it.RefDocNo)
+	refRow := -1
+	if it.RefRow != nil {
+		refRow = *it.RefRow
+	} else if refDocNo != "" {
+		refRow = it.RefLineNumber
+	}
+	return refDocNo, refRow, it.DocRefType
+}
+
+func buildDocumentDetailInsert(route docRoute, docDate time.Time, p docPayload, index int, prepared preparedDocItem) (string, []any) {
+	it := prepared.docItem
+	lineNo := it.LineNumber
+	if p.ExpandSetItems || lineNo == 0 {
+		lineNo = index
+	}
+	wh := firstNonEmpty(it.WHCode, p.WHCode)
+	shelf := firstNonEmpty(it.ShelfCode, p.ShelfCode)
+	wh2 := firstNonEmpty(it.WHCode2, wh)
+	shelf2 := firstNonEmpty(it.ShelfCode2, shelf)
+	vatValue := it.TotalVATValue
+	if vatValue == 0 {
+		vatValue = it.VATAmount
+	}
+	sumAmount := it.SumAmount
+	if sumAmount == 0 {
+		sumAmount = round2(it.Qty * it.Price)
+	}
+	sumExc := it.SumAmountExclVAT
+	if sumExc == 0 {
+		sumExc = sumAmount
+	}
+	priceExc := it.PriceExcludeVAT
+	if priceExc == 0 {
+		priceExc = it.Price
+	}
+	docRef := firstNonEmpty(it.DocRef, p.DocRef)
+	isGetPrice := it.IsGetPrice
+	if isGetPrice == 0 {
+		isGetPrice = 1
+	}
+
+	calcFlag := documentDetailCalcFlag(route)
+	refDocNo, refRow, docRefType := detailRefFields(it)
+
+	sqlStr := `
+			INSERT INTO ic_trans_detail (
+				trans_type, trans_flag, doc_date, doc_no, line_number,
+				cust_code, doc_time, calc_flag, inquiry_type,
+				item_code, item_name, unit_code, is_permium, is_get_price,
+				wh_code, shelf_code, wh_code_2, shelf_code_2,
+				qty, price, price_exclude_vat,
+				discount_amount, discount, total_vat_value,
+				sum_amount, sum_amount_exclude_vat,
+				tax_type, vat_type,
+				doc_ref, branch_code,
+				item_type, ref_guid, set_ref_price, set_ref_qty,
+				item_code_main, set_ref_line, price_set_ratio,
+				ref_doc_no, ref_row, doc_ref_type,
+				last_status
+			) VALUES (
+				$1,$2,$3,$4,$5,
+				$6,$7,$8,$9,
+				$10,$11,$12,$13,$14,
+				$15,$16,$17,$18,
+				$19,$20,$21,
+				$22,$23,$24,
+				$25,$26,
+				$27,$28,
+				$29,$30,
+				$31,$32,$33,$34,
+				$35,$36,$37,
+				$38,$39,$40,
+				0
+			)`
+	args := []any{
+		route.transType, route.transFlag, docDate, p.DocNo, lineNo,
+		p.CustCode, p.DocTime, calcFlag, p.InquiryType,
+		strings.TrimSpace(it.ItemCode), it.ItemName, strings.TrimSpace(it.UnitCode), it.IsPremium, isGetPrice,
+		wh, shelf, wh2, shelf2,
+		profileDecimalArg(p.DocumentProfileVersion, it.QtyDecimal, it.Qty),
+		profileDecimalArg(p.DocumentProfileVersion, it.PriceDecimal, it.Price),
+		profileDecimalArg(p.DocumentProfileVersion, it.PriceExcludeVATDecimal, priceExc),
+		profileDecimalArg(p.DocumentProfileVersion, it.DiscountAmountDecimal, it.DiscountAmount),
+		firstNonEmpty(it.DiscountAmountDecimal, fmt.Sprintf("%v", it.DiscountAmount)),
+		profileDecimalArg(p.DocumentProfileVersion, it.VATAmountDecimal, vatValue),
+		profileDecimalArg(p.DocumentProfileVersion, it.SumAmountDecimal, sumAmount),
+		profileDecimalArg(p.DocumentProfileVersion, it.SumAmountExclVATDecimal, sumExc),
+		it.TaxType, p.VATType,
+		docRef, p.BranchCode,
+		prepared.ItemType, prepared.RefGUID, prepared.SetRefPrice, prepared.SetRefQty,
+		prepared.ItemCodeMain, prepared.SetRefLine, prepared.PriceSetRatio,
+		refDocNo, refRow, docRefType,
+	}
+	return sqlStr, args
 }
 
 func configureDocumentTransaction(ctx context.Context, tx pgx.Tx) error {
@@ -1193,7 +1272,7 @@ func prepareDocumentItems(p docPayload, items []docItem, route docRoute, product
 			return nil, newAppError(http.StatusConflict, "set_product_expansion_disabled", "set product expansion must be enabled before creating a document with set products", gin.H{"item_code": item.ItemCode})
 		}
 		if product.ItemType != 3 {
-			prepared = append(prepared, preparedDocItem{docItem: item})
+			prepared = append(prepared, preparedDocItem{docItem: item, ItemType: product.ItemType})
 			if len(prepared) > maxDocumentItems {
 				return nil, expandedItemLimitError(len(prepared))
 			}
@@ -1244,7 +1323,9 @@ func prepareDocumentItems(p docPayload, items []docItem, route docRoute, product
 			childPrice := round6(childSum / childQty)
 			childPriceExclude := round6(childExclude / childQty)
 			child := docItem{
-				DocRef: item.DocRef, ItemCode: component.ItemCode, ItemName: component.ItemName,
+				DocRef: item.DocRef, RefDocNo: item.RefDocNo, RefLineNumber: item.RefLineNumber,
+				RefRow: item.RefRow, DocRefType: item.DocRefType,
+				ItemCode: component.ItemCode, ItemName: component.ItemName,
 				IsGetPrice: 1, UnitCode: component.UnitCode,
 				WHCode: item.WHCode, ShelfCode: item.ShelfCode, WHCode2: item.WHCode2, ShelfCode2: item.ShelfCode2,
 				Qty: childQty, Price: childPrice, PriceExcludeVAT: childPriceExclude,
@@ -1726,6 +1807,9 @@ func normalizeInsertedDocument(ctx context.Context, tx pgx.Tx, docNo string, tra
 			item_name = COALESCE(NULLIF(d.item_name,''), (
 				SELECT i.name_1 FROM ic_inventory i WHERE i.code = d.item_code LIMIT 1
 			)),
+			item_type = COALESCE((
+				SELECT i.item_type FROM ic_inventory i WHERE i.code = d.item_code LIMIT 1
+			), d.item_type, 0),
 			stand_value = COALESCE((
 				SELECT u.stand_value FROM ic_unit_use u WHERE u.ic_code = d.item_code AND u.code = d.unit_code LIMIT 1
 			), d.stand_value, 1),
