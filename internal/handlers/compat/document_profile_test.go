@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/gin-gonic/gin"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -14,6 +13,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+	"sml-api-bybos/internal/middleware"
 )
 
 func TestDocumentProfileCapabilityIsExplicitAndVersioned(t *testing.T) {
@@ -293,6 +296,17 @@ func profilePayloadForTest() docPayload {
 			PriceExcludeVATDecimal: "93.46", DiscountAmountDecimal: "0.00", SumAmountDecimal: "100.00",
 			VATAmountDecimal: "6.54", SumAmountExclVATDecimal: "93.46",
 		}},
+	}
+}
+
+func TestProfileAllowsMarketplaceGoodsWhenShipmentIsNotApplicable(t *testing.T) {
+	p := profilePayloadForTest()
+	p.MarketplacePhysicalGoods = true
+	p.ShipmentApplicability = "not_applicable"
+	p.Shipment = nil
+
+	if err := normalizeAndValidate(&p, p.Details, routeSaleInvoice); err != nil {
+		t.Fatalf("stock-focused marketplace document must not require shipment: %v", err)
 	}
 }
 
@@ -591,23 +605,26 @@ func TestProfileRelationsWriteVATShipmentAndMainLogInCallerTransaction(t *testin
 		}
 	}
 	vatCall := tx.execCalls[0]
-	if len(vatCall.args) != 16 {
-		t.Fatalf("VAT profile args=%d, want 16 so VAT metadata and document identity use independent PostgreSQL parameters", len(vatCall.args))
+	if len(vatCall.args) != 17 {
+		t.Fatalf("VAT profile args=%d, want 17 so vat_calc, VAT metadata, and document identity use independent PostgreSQL parameters", len(vatCall.args))
 	}
 	if vatCall.args[1] != p.DocNo || vatCall.args[2] != p.DocNo {
 		t.Fatalf("VAT doc identity args=%#v, want independent doc_no/vat_number values", vatCall.args[:3])
 	}
-	if fmt.Sprint(vatCall.args[10]) != "9" || fmt.Sprint(vatCall.args[11]) != "2569" {
-		t.Fatalf("VAT effective period/year args=%#v, want September 2569", vatCall.args[10:12])
+	if fmt.Sprint(vatCall.args[10]) != "1" {
+		t.Fatalf("VAT register vat_calc arg=%#v, want 1 for sale invoice", vatCall.args[10])
 	}
-	if fmt.Sprint(vatCall.args[13]) != "0" {
-		t.Fatalf("VAT sale-register type arg=%#v, want 0 independent from the header VAT mode", vatCall.args[13])
+	if fmt.Sprint(vatCall.args[11]) != "9" || fmt.Sprint(vatCall.args[12]) != "2569" {
+		t.Fatalf("VAT effective period/year args=%#v, want September 2569", vatCall.args[11:13])
+	}
+	if fmt.Sprint(vatCall.args[14]) != "0" {
+		t.Fatalf("VAT sale-register type arg=%#v, want 0 independent from the header VAT mode", vatCall.args[14])
 	}
 	if !strings.Contains(vatCall.sql, "vat_effective_period,vat_effective_year") ||
 		!strings.Contains(vatCall.sql, "branch_code,vat_type") ||
-		!strings.Contains(vatCall.sql, "$10,1,$11,$12,$13,$14") ||
-		!strings.Contains(vatCall.sql, "doc_no=$15 AND trans_flag=$16") {
-		t.Fatal("VAT profile must persist Buddhist effective period/year, keep the sale-register type independent, and separate NOT EXISTS parameters")
+		!strings.Contains(vatCall.sql, "$10,$11,$12,$13,$14,$15") ||
+		!strings.Contains(vatCall.sql, "doc_no=$16 AND trans_flag=$17") {
+		t.Fatal("VAT profile must persist vat_calc, Buddhist effective period/year, keep the sale-register type independent, and separate NOT EXISTS parameters")
 	}
 	shipmentCall := tx.execCalls[1]
 	if len(shipmentCall.args) != 11 || !strings.Contains(shipmentCall.sql, "doc_no=$10 AND trans_flag=$11") {
@@ -677,8 +694,8 @@ func TestProfileVATEffectivePeriodRollsOverToNextBuddhistYear(t *testing.T) {
 		t.Fatal(err)
 	}
 	vatCall := tx.execCalls[0]
-	if fmt.Sprint(vatCall.args[10]) != "1" || fmt.Sprint(vatCall.args[11]) != "2570" {
-		t.Fatalf("VAT effective period/year args=%#v, want January 2570", vatCall.args[10:12])
+	if fmt.Sprint(vatCall.args[11]) != "1" || fmt.Sprint(vatCall.args[12]) != "2570" {
+		t.Fatalf("VAT effective period/year args=%#v, want January 2570", vatCall.args[11:13])
 	}
 }
 
@@ -705,5 +722,175 @@ func TestProfileERPLogFillsExistingMinimalRow(t *testing.T) {
 	}
 	if status != "updated" || !strings.Contains(pool.execSQL, "UPDATE erp_logs") || !strings.Contains(pool.execSQL, "data_new") {
 		t.Fatalf("status/sql=%q/%s", status, pool.execSQL)
+	}
+}
+
+func TestProfileVATCalcAndCreditNoteReceivableFields(t *testing.T) {
+	if got := saleVATRegisterCalc(routeSaleInvoice); got != 1 {
+		t.Fatalf("SI vat_calc=%d want 1", got)
+	}
+	if got := saleVATRegisterCalc(routeCreditNote); got != -1 {
+		t.Fatalf("CN vat_calc=%d want -1", got)
+	}
+
+	p := profilePayloadForTest()
+	p.DocNo = "BF-CN26090001"
+	p.DocRef = "BF-INV26090001"
+	p.DocRefDate = "2026-09-02"
+	if err := normalizeAndValidateProfile(&p, p.Details, routeCreditNote); err != nil {
+		t.Fatal(err)
+	}
+	tx := &docRefFakeTx{}
+	if _, err := writeProfileRelations(context.Background(), tx, p, routeCreditNote, strings.Repeat("d", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.execCalls) != 3 {
+		t.Fatalf("CN relation calls=%d want 3", len(tx.execCalls))
+	}
+	vatCall := tx.execCalls[0]
+	if !strings.Contains(vatCall.sql, "gl_journal_vat_sale") || len(vatCall.args) != 17 || fmt.Sprint(vatCall.args[10]) != "-1" {
+		t.Fatalf("CN VAT register call=%+v", vatCall)
+	}
+	aparCall := tx.execCalls[1]
+	if !strings.Contains(aparCall.sql, "ap_ar_trans_detail") ||
+		!strings.Contains(aparCall.sql, "calc_flag,") ||
+		!strings.Contains(aparCall.sql, "final_amount,") ||
+		!strings.Contains(aparCall.sql, "SELECT -1,$1,$2,$3,$4,0,$5,$6,$7,$7,$7,0,$8,1,0") {
+		t.Fatalf("CN ap_ar_trans_detail SQL missing calc_flag=-1/final_amount=0: %s", aparCall.sql)
+	}
+}
+
+func TestGatewayCapabilitiesIncludesTenantERPOptionsAndFallsBackOnError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("authenticated tenant includes erp_option flags", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set(middleware.TenantKey, "aoy")
+		h := NewWriteHandler(nil, zap.NewNop())
+		h.loadERPOptions = func(_ context.Context, tenant string) (*tenantERPOptions, error) {
+			if tenant != "aoy" {
+				t.Fatalf("tenant=%q want aoy", tenant)
+			}
+			return &tenantERPOptions{GLProcessRealtime: 1, InventoryGLPost: 0, DisableICCostProcess: 1}, nil
+		}
+		h.Capabilities(ctx)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var resp struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Data["gl_process_realtime"] != float64(1) ||
+			resp.Data["inventory_gl_post"] != float64(0) ||
+			resp.Data["disable_ic_cost_process"] != float64(1) {
+			t.Fatalf("missing erp_option capabilities: %+v", resp.Data)
+		}
+	})
+
+	t.Run("erp_option query error omits flags without failing handshake", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set(middleware.TenantKey, "aoy")
+		h := NewWriteHandler(nil, zap.NewNop())
+		h.loadERPOptions = func(context.Context, string) (*tenantERPOptions, error) {
+			return nil, errors.New("erp_option relation unavailable")
+		}
+		h.Capabilities(ctx)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var resp struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"gl_process_realtime", "inventory_gl_post", "disable_ic_cost_process"} {
+			if _, ok := resp.Data[key]; ok {
+				t.Fatalf("expected %s omitted on erp_option error: %+v", key, resp.Data)
+			}
+		}
+		if resp.Data["contract_revision"] != salesProfileContractRevision {
+			t.Fatalf("contract_revision missing: %+v", resp.Data)
+		}
+	})
+}
+
+func TestProfileLogsPreserveCancelTypeAndSaleInvoiceDetailRefs(t *testing.T) {
+	p := profilePayloadForTest()
+	p.DocNo = "BF-SSC26090009"
+	p.DocRef = "BF-SO26090009"
+	p.DocRefDate = "2026-09-02"
+	p.CancelType = 1
+	p.Details = nil
+	p.TotalValue, p.TotalValueDecimal = 0, "0"
+	p.TotalBeforeVAT, p.TotalBeforeVATDecimal = 0, "0"
+	p.TotalVATValue, p.TotalVATValueDecimal = 0, "0"
+	p.TotalAfterVAT, p.TotalAfterVATDecimal = 0, "0"
+	p.TotalAmount, p.TotalAmountDecimal = 0, "0"
+
+	mainXML := buildMainLogData1(p, routeSaleOrderCancel)
+	if !strings.Contains(mainXML, "f=cancel_type&gt;1&lt;/d&gt;") {
+		t.Fatalf("main log must reflect cancel_type=1: %s", mainXML)
+	}
+	body, err := buildERPLogDataNew(p, routeSaleOrderCancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sscData struct {
+		ScreenTop struct {
+			CancelType int `json:"cancel_type"`
+		} `json:"screentop"`
+	}
+	if err := json.Unmarshal(body, &sscData); err != nil {
+		t.Fatal(err)
+	}
+	if sscData.ScreenTop.CancelType != 1 {
+		t.Fatalf("ERP screentop cancel_type=%d want 1", sscData.ScreenTop.CancelType)
+	}
+
+	si := profilePayloadForTest()
+	si.Details[0].RefDocNo = "BF-SO26090009"
+	si.Details[0].RefLineNumber = 2
+	si.Details[0].DocRefType = 1
+	if err := normalizeAndValidate(&si, si.Details, routeSaleInvoice); err != nil {
+		t.Fatal(err)
+	}
+	siBody, err := buildERPLogDataNew(si, routeSaleInvoice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var siData struct {
+		ScreenDetail []map[string]any `json:"screendetail"`
+	}
+	if err := json.Unmarshal(siBody, &siData); err != nil {
+		t.Fatal(err)
+	}
+	if len(siData.ScreenDetail) != 1 ||
+		siData.ScreenDetail[0]["ref_doc_no"] != "BF-SO26090009" ||
+		siData.ScreenDetail[0]["ref_row"] != float64(2) ||
+		siData.ScreenDetail[0]["doc_ref_type"] != float64(1) {
+		t.Fatalf("SI ERP detail refs=%+v", siData.ScreenDetail)
+	}
+
+	plain := profilePayloadForTest()
+	plainBody, err := buildERPLogDataNew(plain, routeSaleInvoice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plainData struct {
+		ScreenDetail []map[string]any `json:"screendetail"`
+	}
+	if err := json.Unmarshal(plainBody, &plainData); err != nil {
+		t.Fatal(err)
+	}
+	if plainData.ScreenDetail[0]["ref_doc_no"] != "" ||
+		plainData.ScreenDetail[0]["ref_row"] != float64(0) ||
+		plainData.ScreenDetail[0]["doc_ref_type"] != float64(0) {
+		t.Fatalf("standalone SI ERP detail must keep zero defaults: %+v", plainData.ScreenDetail)
 	}
 }

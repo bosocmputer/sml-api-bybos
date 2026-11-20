@@ -27,6 +27,7 @@ type salesProfileGoldenFixture struct {
 		DetailCalcFlag     int      `json:"detail_calc_flag"`
 		RequiredRelations  []string `json:"required_relations"`
 		ForbiddenRelations []string `json:"forbidden_relations"`
+		SourceUpdate       string   `json:"source_update"`
 		MainLogScreen      int      `json:"main_log_screen"`
 		MainLogMenu        string   `json:"main_log_menu"`
 		ERPSections        []string `json:"erp_sections"`
@@ -43,6 +44,7 @@ type salesProfileGoldenFixture struct {
 		DetailCalcFlag         int    `json:"detail_calc_flag"`
 		DetailBranchRule       string `json:"detail_branch_rule"`
 		RefAmountAuthority     string `json:"ref_amount_authority"`
+		RefDiffAuthority       string `json:"ref_diff_authority"`
 		ReceivableAuthority    string `json:"receivable_authority"`
 		PartialReturnSupported bool   `json:"partial_return_supported"`
 	} `json:"credit_note"`
@@ -87,6 +89,16 @@ func TestSalesDocumentProfileGoldenFixtureIsCompleteAndPIIFree(t *testing.T) {
 		if !hasGLGuard {
 			t.Fatalf("route %s does not explicitly forbid GL writes", route.Name)
 		}
+		if route.Name == "saleordercancel" {
+			for _, relation := range route.ForbiddenRelations {
+				if relation == "ap_ar" {
+					t.Fatalf("saleordercancel must not forbid ap_ar writes: %+v", route)
+				}
+			}
+			if route.SourceUpdate != "saleorder.used_status=1,doc_success=1" {
+				t.Fatalf("saleordercancel source_update=%q want saleorder.used_status=1,doc_success=1", route.SourceUpdate)
+			}
+		}
 	}
 	sort.Strings(gotRoutes)
 	if !reflect.DeepEqual(gotRoutes, wantRoutes) {
@@ -105,7 +117,8 @@ func TestSalesDocumentProfileGoldenFixtureIsCompleteAndPIIFree(t *testing.T) {
 		}
 	}
 	if fixture.CreditNote.DetailCalcFlag != 1 || fixture.CreditNote.DetailBranchRule != "copy_source_exactly" ||
-		fixture.CreditNote.RefAmountAuthority != "source.total_value" || fixture.CreditNote.ReceivableAuthority != "source.total_amount" ||
+		fixture.CreditNote.RefAmountAuthority != "source.total_amount" || fixture.CreditNote.RefDiffAuthority != "source.total_amount" ||
+		fixture.CreditNote.ReceivableAuthority != "source.total_amount" ||
 		fixture.CreditNote.PartialReturnSupported {
 		t.Fatalf("credit-note contract drifted: %+v", fixture.CreditNote)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,10 +17,12 @@ import (
 	"sml-api-bybos/internal/api"
 	"sml-api-bybos/internal/middleware"
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlperiod"
 )
 
 type saleInvoiceCancelRequest struct {
 	DocumentProfileVersion string `json:"document_profile_version"`
+	CancelType             int    `json:"cancel_type,omitempty"`
 	DocNo                  string `json:"doc_no"`
 	DocDate                string `json:"doc_date"`
 	DocTime                string `json:"doc_time"`
@@ -133,6 +136,9 @@ type saleInvoiceForCancel struct {
 	TotalExceptVAT                                                  float64
 	InquiryType                                                     int
 	UsedStatus                                                      int
+	LastStatus                                                      int
+	UsedStatus2                                                     int
+	DocSuccess                                                      int
 	VATRateDecimal, TotalValueDecimal, TotalVATValueDecimal         string
 	TotalAfterVATDecimal, TotalAmountDecimal, TotalBeforeVATDecimal string
 	TotalDiscountDecimal, TotalExceptVATDecimal                     string
@@ -277,9 +283,42 @@ func sourceExactDecimal(exact string, numeric float64) (string, float64) {
 }
 
 func creditNoteReferenceAmounts(src saleInvoiceForCancel) (string, string) {
-	refAmount, _ := sourceExactDecimal(src.TotalValueDecimal, src.TotalValue)
-	receivableAmount, _ := sourceExactDecimal(src.TotalAmountDecimal, src.TotalAmount)
-	return refAmount, receivableAmount
+	totalAmount, _ := sourceExactDecimal(src.TotalAmountDecimal, src.TotalAmount)
+	return totalAmount, totalAmount
+}
+
+func creditNoteFinalAmount(debtBalance, debtAmount string) string {
+	balance, okBal := new(big.Rat).SetString(strings.TrimSpace(debtBalance))
+	amount, okAmt := new(big.Rat).SetString(strings.TrimSpace(debtAmount))
+	if !okBal || !okAmt {
+		return "0"
+	}
+	diff := new(big.Rat).Sub(balance, amount)
+	if diff.Sign() == 0 {
+		return "0"
+	}
+	s := diff.FloatString(6)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
+	return s
+}
+
+func checkOpenAccountingPeriod(ctx context.Context, tx smlperiod.RowQueryer, docDate time.Time) error {
+	err := smlperiod.CheckOpenPeriod(ctx, tx, docDate)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, smlperiod.ErrPeriodClosed) || errors.Is(err, smlperiod.ErrPeriodNotOpen) {
+		return newAppError(
+			http.StatusConflict,
+			"accounting_period_closed",
+			err.Error(),
+			gin.H{"doc_date": docDate.Format("2006-01-02")},
+		)
+	}
+	return err
 }
 
 func saleInvoiceCancellationPreviewFromSource(src saleInvoiceForCancel, req saleInvoiceCancelRequest, p docPayload, route docRoute) saleInvoiceCancelPreview {
@@ -492,11 +531,14 @@ func createSaleInvoiceCancellation(ctx context.Context, pool txBeginner, tenant,
 		}
 		return preview, 0, nil
 	}
+	docDate, docTime, docFormat := normalizedCancelDocFields(req)
+	if err := checkOpenAccountingPeriod(ctx, tx, docDate); err != nil {
+		return saleInvoiceCancelPreview{}, 0, err
+	}
 	src, err := loadSaleInvoiceForCancel(ctx, tx, saleDocNo, true)
 	if err != nil {
 		return saleInvoiceCancelPreview{}, 0, err
 	}
-	docDate, docTime, docFormat := normalizedCancelDocFields(req)
 	p := preview.profilePayload
 	vatRate, totalValue, totalVATValue := any(src.VATRate), any(src.TotalValue), any(src.TotalVATValue)
 	totalAfterVAT, totalAmount := any(src.TotalAfterVAT), any(src.TotalAmount)
@@ -568,53 +610,8 @@ func createSaleInvoiceCancellation(ctx context.Context, pool txBeginner, tenant,
 		if replacement, ok := refGUIDs[it.SetRefLine]; ok {
 			setRefLine = replacement
 		}
-		detailBatch.Queue(`
-			INSERT INTO ic_trans_detail (
-				trans_type, trans_flag, doc_date, doc_no, line_number,
-				cust_code, doc_time, calc_flag, inquiry_type,
-				item_code, item_name, unit_code, is_permium, is_get_price,
-				wh_code, shelf_code, wh_code_2, shelf_code_2,
-				qty, price, price_exclude_vat,
-				discount_amount, discount, total_vat_value,
-				sum_amount, sum_amount_exclude_vat,
-				tax_type, vat_type,
-				ref_doc_no, ref_line_number, doc_ref_type,
-				branch_code,
-				item_type, ref_guid, set_ref_price, set_ref_qty,
-				item_code_main, set_ref_line, price_set_ratio,
-				last_status
-			) VALUES (
-				$1,$2,$3,$4,$5,
-				$6,$7,1,$8,
-				$9,$10,$11,$12,$13,
-				$14,$15,$16,$17,
-				$18,$19,$20,
-				$21,$22,$23,
-				$24,$25,
-				$26,$27,
-				$28,$29,1,
-				$30,
-				$31,$32,$33,$34,
-				$35,$36,$37,
-				0
-			)`,
-			models.TransTypeSale, models.TransFlagCreditNote, docDate, req.DocNo, it.LineNumber,
-			src.CustCode, docTime, src.InquiryType,
-			it.ItemCode, it.ItemName, it.UnitCode, it.IsPremium, firstNonZero(it.IsGetPrice, 1),
-			it.WHCode, it.ShelfCode, it.WHCode2, it.ShelfCode2,
-			profileDecimalArg(req.DocumentProfileVersion, it.QtyDecimal, it.Qty),
-			profileDecimalArg(req.DocumentProfileVersion, it.PriceDecimal, it.Price),
-			profileDecimalArg(req.DocumentProfileVersion, it.PriceExcludeVATDecimal, it.PriceExcludeVAT),
-			profileDecimalArg(req.DocumentProfileVersion, it.DiscountAmountDecimal, it.DiscountAmount), it.Discount,
-			profileDecimalArg(req.DocumentProfileVersion, it.TotalVATValueDecimal, it.TotalVATValue),
-			profileDecimalArg(req.DocumentProfileVersion, it.SumAmountDecimal, it.SumAmount),
-			profileDecimalArg(req.DocumentProfileVersion, it.SumAmountExclVATDecimal, it.SumAmountExclVAT),
-			it.TaxType, it.VATType,
-			src.DocNo, it.LineNumber,
-			it.BranchCode,
-			it.ItemType, refGUID, it.SetRefPrice, it.SetRefQty,
-			it.ItemCodeMain, setRefLine, it.PriceSetRatio,
-		)
+		detailSQL, detailArgs := creditNoteDetailInsertSQLAndArgs(req.DocumentProfileVersion, docDate, req.DocNo, docTime, src, it, refGUID, setRefLine)
+		detailBatch.Queue(detailSQL, detailArgs...)
 	}
 	detailResults := tx.SendBatch(ctx, &detailBatch)
 	for _, it := range src.Items {
@@ -628,19 +625,8 @@ func createSaleInvoiceCancellation(ctx context.Context, pool txBeginner, tenant,
 	if err := detailResults.Close(); err != nil {
 		return saleInvoiceCancelPreview{}, rowsWritten, fmt.Errorf("close credit note detail insert batch: %w", err)
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO ap_ar_trans_detail (
-			trans_type, trans_flag, doc_date, doc_no, line_number,
-			billing_no, billing_date,
-			sum_debt_value, sum_debt_amount, sum_debt_balance,
-			sum_before_vat, bill_type, last_status
-		) VALUES ($1,$2,$3,$4,0,$5,$6,$7,$7,$7,$8,1,0)`,
-		models.TransTypeSale, models.TransFlagCreditNote, docDate, req.DocNo,
-		src.DocNo, src.DocDate, profileDecimalArg(req.DocumentProfileVersion, receivableAmount, src.TotalAmount),
-		profileDecimalArg(req.DocumentProfileVersion, src.TotalBeforeVATDecimal, src.TotalBeforeVAT),
-	)
-	if err != nil {
-		return saleInvoiceCancelPreview{}, rowsWritten, fmt.Errorf("insert credit note receivable reference: %w", err)
+	if err := insertCreditNoteReceivableRef(ctx, tx, req.DocumentProfileVersion, docDate, req.DocNo, src, receivableAmount); err != nil {
+		return saleInvoiceCancelPreview{}, rowsWritten, err
 	}
 	rowsWritten++
 	if p != nil && p.DocumentProfileVersion == documentProfileV1 {
@@ -725,11 +711,14 @@ func createSaleInvoiceVoid(ctx context.Context, pool txBeginner, tenant, saleDoc
 		}
 		return preview, 0, nil
 	}
+	docDate, docTime, docFormat := normalizedVoidDocFields(req)
+	if err := checkOpenAccountingPeriod(ctx, tx, docDate); err != nil {
+		return saleInvoiceCancelPreview{}, 0, err
+	}
 	src, err := loadSaleInvoiceForCancel(ctx, tx, saleDocNo, true)
 	if err != nil {
 		return saleInvoiceCancelPreview{}, 0, err
 	}
-	docDate, docTime, docFormat := normalizedVoidDocFields(req)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO ic_trans (
 			trans_type, trans_flag, doc_date, doc_no, doc_time, doc_format_code,
@@ -749,23 +738,8 @@ func createSaleInvoiceVoid(ctx context.Context, pool txBeginner, tenant, saleDoc
 		return saleInvoiceCancelPreview{}, 0, fmt.Errorf("insert sale invoice cancellation header: %w", err)
 	}
 	rowsWritten := 1
-	headerResult, err := tx.Exec(ctx, `
-		UPDATE ic_trans
-		   SET last_status=1
-		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(last_status,0)=0`,
-		src.DocNo, models.TransFlagSaleInvoice)
-	if err != nil {
-		return saleInvoiceCancelPreview{}, rowsWritten, fmt.Errorf("cancel source sale invoice header: %w", err)
-	}
-	if headerResult.RowsAffected() != 1 {
-		return saleInvoiceCancelPreview{}, rowsWritten, newAppError(http.StatusConflict, "source_sale_state_changed", "source sale invoice changed before cancellation", gin.H{"sale_doc_no": src.DocNo})
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE ic_trans_detail
-		   SET last_status=1
-		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(last_status,0)=0`,
-		src.DocNo, models.TransFlagSaleInvoice); err != nil {
-		return saleInvoiceCancelPreview{}, rowsWritten, fmt.Errorf("cancel source sale invoice details: %w", err)
+	if err := closeVoidedSaleInvoiceSource(ctx, tx, src.DocNo); err != nil {
+		return saleInvoiceCancelPreview{}, rowsWritten, err
 	}
 	if preview.profilePayload != nil && preview.profilePayload.DocumentProfileVersion == documentProfileV1 {
 		profileRows, err := writeProfileRelations(ctx, tx, *preview.profilePayload, routeSaleInvoiceCancel, preview.PayloadHash)
@@ -833,17 +807,12 @@ func buildSaleInvoiceVoidPreview(ctx context.Context, tx pgx.Tx, tenant, saleDoc
 	} else if other != "" {
 		return saleInvoiceCancelPreview{}, conflictingCancellationError(saleDocNo, other, models.TransFlagCreditNote)
 	}
-	src, err := loadSaleInvoiceForCancel(ctx, tx, saleDocNo, lock)
+	src, err := loadSaleInvoiceForCancelAnyState(ctx, tx, saleDocNo, lock)
 	if err != nil {
 		return saleInvoiceCancelPreview{}, err
 	}
-	if src.UsedStatus == 1 {
-		return saleInvoiceCancelPreview{}, newAppError(
-			http.StatusConflict,
-			"sale_invoice_already_referenced",
-			"sale invoice is already referenced and cannot be voided",
-			nil,
-		)
+	if err := validateSaleInvoiceVoidable(ctx, tx, src); err != nil {
+		return saleInvoiceCancelPreview{}, err
 	}
 	_, _, docFormat := normalizedVoidDocFields(req)
 	if err := validateCancellationDocFormat(ctx, tx, docFormat, "SIC"); err != nil {
@@ -933,6 +902,14 @@ func buildSaleInvoiceCancelPreview(ctx context.Context, tx pgx.Tx, tenant, saleD
 	if err != nil {
 		return saleInvoiceCancelPreview{}, err
 	}
+	if src.InquiryType == 1 || src.InquiryType == 3 || src.InquiryType == 5 {
+		return saleInvoiceCancelPreview{}, newAppError(
+			http.StatusBadRequest,
+			"cash_credit_note_not_supported",
+			fmt.Sprintf("inquiry_type %d (cash credit note) is not supported: cb_trans cash/bank refund creation is not implemented", src.InquiryType),
+			gin.H{"sale_doc_no": src.DocNo, "inquiry_type": src.InquiryType},
+		)
+	}
 	if src.UsedStatus == 1 {
 		return saleInvoiceCancelPreview{}, newAppError(http.StatusConflict, "source_sale_already_used", "source sale invoice is already referenced but no credit note was found", gin.H{"sale_doc_no": saleDocNo})
 	}
@@ -1014,7 +991,7 @@ func loadSaleInvoiceForCancelState(ctx context.Context, tx pgx.Tx, saleDocNo str
 		       COALESCE(total_after_vat,0)::float8, COALESCE(total_amount,0)::float8,
 		       COALESCE(total_before_vat,0)::float8, COALESCE(total_discount,0)::float8,
 		       COALESCE(total_except_vat,0)::float8, COALESCE(inquiry_type,0),
-		       COALESCE(used_status,0),
+		       COALESCE(used_status,0), COALESCE(last_status,0), COALESCE(used_status_2,0), COALESCE(doc_success,0),
 		       COALESCE(vat_rate,0)::text, COALESCE(total_value,0)::text,
 		       COALESCE(total_vat_value,0)::text, COALESCE(total_after_vat,0)::text,
 		       COALESCE(total_amount,0)::text, COALESCE(total_before_vat,0)::text,
@@ -1035,7 +1012,7 @@ func loadSaleInvoiceForCancelState(ctx context.Context, tx pgx.Tx, saleDocNo str
 		&src.VATType, &src.VATRate,
 		&src.TotalValue, &src.TotalVATValue, &src.TotalAfterVAT, &src.TotalAmount,
 		&src.TotalBeforeVAT, &src.TotalDiscount, &src.TotalExceptVAT, &src.InquiryType,
-		&src.UsedStatus,
+		&src.UsedStatus, &src.LastStatus, &src.UsedStatus2, &src.DocSuccess,
 		&src.VATRateDecimal, &src.TotalValueDecimal, &src.TotalVATValueDecimal,
 		&src.TotalAfterVATDecimal, &src.TotalAmountDecimal, &src.TotalBeforeVATDecimal,
 		&src.TotalDiscountDecimal, &src.TotalExceptVATDecimal,
@@ -1172,4 +1149,178 @@ func firstNonZeroFloat(v, fallback float64) float64 {
 		return v
 	}
 	return fallback
+}
+
+func creditNoteDetailInsertSQLAndArgs(
+	profileVersion string,
+	docDate time.Time,
+	cancelDocNo string,
+	docTime string,
+	src saleInvoiceForCancel,
+	it saleInvoiceCancelLine,
+	refGUID string,
+	setRefLine string,
+) (string, []any) {
+	sqlStr := `
+			INSERT INTO ic_trans_detail (
+				trans_type, trans_flag, doc_date, doc_no, line_number,
+				cust_code, doc_time, calc_flag, inquiry_type,
+				item_code, item_name, unit_code, is_permium, is_get_price,
+				wh_code, shelf_code, wh_code_2, shelf_code_2,
+				qty, price, price_exclude_vat,
+				discount_amount, discount, total_vat_value,
+				sum_amount, sum_amount_exclude_vat,
+				tax_type, vat_type,
+				ref_doc_no, ref_line_number, ref_row, doc_ref_type,
+				branch_code,
+				item_type, ref_guid, set_ref_price, set_ref_qty,
+				item_code_main, set_ref_line, price_set_ratio,
+				last_status
+			) VALUES (
+				$1,$2,$3,$4,$5,
+				$6,$7,1,$8,
+				$9,$10,$11,$12,$13,
+				$14,$15,$16,$17,
+				$18,$19,$20,
+				$21,$22,$23,
+				$24,$25,
+				$26,$27,
+				$28,$29,$30,1,
+				$31,
+				$32,$33,$34,$35,
+				$36,$37,$38,
+				0
+			)`
+	args := []any{
+		models.TransTypeSale, models.TransFlagCreditNote, docDate, cancelDocNo, it.LineNumber,
+		src.CustCode, docTime, src.InquiryType,
+		it.ItemCode, it.ItemName, it.UnitCode, it.IsPremium, firstNonZero(it.IsGetPrice, 1),
+		it.WHCode, it.ShelfCode, it.WHCode2, it.ShelfCode2,
+		profileDecimalArg(profileVersion, it.QtyDecimal, it.Qty),
+		profileDecimalArg(profileVersion, it.PriceDecimal, it.Price),
+		profileDecimalArg(profileVersion, it.PriceExcludeVATDecimal, it.PriceExcludeVAT),
+		profileDecimalArg(profileVersion, it.DiscountAmountDecimal, it.DiscountAmount), it.Discount,
+		profileDecimalArg(profileVersion, it.TotalVATValueDecimal, it.TotalVATValue),
+		profileDecimalArg(profileVersion, it.SumAmountDecimal, it.SumAmount),
+		profileDecimalArg(profileVersion, it.SumAmountExclVATDecimal, it.SumAmountExclVAT),
+		it.TaxType, it.VATType,
+		src.DocNo, it.LineNumber, it.LineNumber,
+		it.BranchCode,
+		it.ItemType, refGUID, it.SetRefPrice, it.SetRefQty,
+		it.ItemCodeMain, setRefLine, it.PriceSetRatio,
+	}
+	return sqlStr, args
+}
+
+func insertCreditNoteReceivableRef(
+	ctx context.Context,
+	tx cancellationLockExecutor,
+	profileVersion string,
+	docDate time.Time,
+	cancelDocNo string,
+	src saleInvoiceForCancel,
+	receivableAmount string,
+) error {
+	finalAmount := creditNoteFinalAmount(receivableAmount, receivableAmount)
+	_, err := tx.Exec(ctx, `
+		INSERT INTO ap_ar_trans_detail (
+			calc_flag, trans_type, trans_flag, doc_date, doc_no, line_number,
+			billing_no, billing_date,
+			sum_debt_value, sum_debt_balance, sum_debt_amount, final_amount,
+			sum_before_vat, bill_type, last_status
+		) VALUES (-1,$1,$2,$3,$4,0,$5,$6,$7,$7,$7,$8,$9,1,0)`,
+		models.TransTypeSale, models.TransFlagCreditNote, docDate, cancelDocNo,
+		src.DocNo, src.DocDate,
+		profileDecimalArg(profileVersion, receivableAmount, src.TotalAmount),
+		profileDecimalArg(profileVersion, finalAmount, 0),
+		profileDecimalArg(profileVersion, src.TotalBeforeVATDecimal, src.TotalBeforeVAT),
+	)
+	if err != nil {
+		return fmt.Errorf("insert credit note receivable reference: %w", err)
+	}
+	return nil
+}
+
+func validateSaleInvoiceVoidable(ctx context.Context, q smlperiod.RowQueryer, src saleInvoiceForCancel) error {
+	if src.LastStatus != 0 {
+		return newAppError(http.StatusConflict, "sale_invoice_already_cancelled", "sale invoice is already cancelled", gin.H{"sale_doc_no": src.DocNo})
+	}
+	if src.DocSuccess != 0 {
+		return newAppError(http.StatusConflict, "sale_invoice_already_closed", "sale invoice is already closed and cannot be voided", gin.H{"sale_doc_no": src.DocNo})
+	}
+	if src.UsedStatus != 0 {
+		return newAppError(http.StatusConflict, "sale_invoice_already_referenced", "sale invoice is already referenced and cannot be voided", gin.H{"sale_doc_no": src.DocNo})
+	}
+	if src.UsedStatus2 != 0 {
+		return newAppError(http.StatusConflict, "sale_invoice_already_received", "sale invoice already has an AR receipt and cannot be voided", gin.H{"sale_doc_no": src.DocNo})
+	}
+	var receiptDocNo string
+	err := q.QueryRow(ctx, `
+		SELECT COALESCE(doc_no, '')
+		  FROM ap_ar_trans_detail
+		 WHERE trans_flag=$1
+		   AND COALESCE(last_status,0)=0
+		   AND billing_no=$2
+		 ORDER BY roworder DESC
+		 LIMIT 1`, models.TransFlagARReceipt, src.DocNo).Scan(&receiptDocNo)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("check active ar receipt: %w", err)
+	}
+	if receiptDocNo = strings.TrimSpace(receiptDocNo); receiptDocNo != "" {
+		return newAppError(
+			http.StatusConflict,
+			"sale_invoice_already_received",
+			"sale invoice already has an active AR receipt and cannot be voided",
+			gin.H{"sale_doc_no": src.DocNo, "receipt_doc_no": receiptDocNo},
+		)
+	}
+	return nil
+}
+
+func closeVoidedSaleInvoiceSource(ctx context.Context, tx pgx.Tx, saleDocNo string) error {
+	headerResult, err := tx.Exec(ctx, `
+		UPDATE ic_trans
+		   SET last_status=1
+		 WHERE doc_no=$1
+		   AND trans_flag=$2
+		   AND COALESCE(last_status,0)=0
+		   AND COALESCE(used_status,0)=0
+		   AND COALESCE(used_status_2,0)=0
+		   AND COALESCE(doc_success,0)=0`,
+		saleDocNo, models.TransFlagSaleInvoice)
+	if err != nil {
+		return fmt.Errorf("cancel source sale invoice header: %w", err)
+	}
+	if headerResult.RowsAffected() != 1 {
+		return newAppError(http.StatusConflict, "source_sale_state_changed", "source sale invoice changed before cancellation", gin.H{"sale_doc_no": saleDocNo})
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE ic_trans_detail
+		   SET last_status=1
+		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(last_status,0)<>1`,
+		saleDocNo, models.TransFlagSaleInvoice); err != nil {
+		return fmt.Errorf("cancel source sale invoice details: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE ap_ar_trans_detail
+		   SET last_status=1
+		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(last_status,0)<>1`,
+		saleDocNo, models.TransFlagSaleInvoice); err != nil {
+		return fmt.Errorf("cancel source sale invoice receivable details: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE cb_trans
+		   SET status=1
+		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(status,0)<>1`,
+		saleDocNo, models.TransFlagSaleInvoice); err != nil {
+		return fmt.Errorf("cancel source sale invoice cashbook header: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE cb_trans_detail
+		   SET last_status=1
+		 WHERE doc_no=$1 AND trans_flag=$2 AND COALESCE(last_status,0)<>1`,
+		saleDocNo, models.TransFlagSaleInvoice); err != nil {
+		return fmt.Errorf("cancel source sale invoice cashbook details: %w", err)
+	}
+	return nil
 }

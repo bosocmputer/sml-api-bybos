@@ -185,3 +185,42 @@ func TestExistingSetParentMatchesChildrenByRefGUID(t *testing.T) {
 		t.Fatal("normal product does not require set children")
 	}
 }
+
+func TestPrepareDocumentItemsPreservesNonSetItemTypeAndPropagatesSetChildRefs(t *testing.T) {
+	definition := setproducts.BuildDefinition("SET-1", []setproducts.Component{
+		{LineNumber: 1, ItemCode: "C-1", ItemType: 1, UnitCode: "ชิ้น", Qty: 1, SumAmount: 100, UnitFactor: 1, Active: true, UnitValid: true},
+	})
+	products := map[string]setproducts.Product{
+		"SVC-1": {Code: "SVC-1", ItemType: 1, Active: true},
+		"SET-1": {Code: "SET-1", ItemType: 3, Active: true, Definition: &definition},
+	}
+	explicitRefRow := 4
+	payload := docPayload{
+		ExpandSetItems: true, VATType: 2, TotalValue: 200, TotalBeforeVAT: 200,
+		TotalAfterVAT: 200, TotalAmount: 200,
+	}
+	items := []docItem{
+		{
+			ItemCode: "SVC-1", UnitCode: "งาน", Qty: 1, Price: 100, SumAmount: 100, SumAmountExclVAT: 100,
+			RefDocNo: "BF-SO-1", RefLineNumber: 0, DocRefType: 1,
+		},
+		{
+			ItemCode: "SET-1", UnitCode: "ชุด", Qty: 1, Price: 100, SumAmount: 100, SumAmountExclVAT: 100,
+			RefDocNo: "BF-SO-1", RefLineNumber: 1, RefRow: &explicitRefRow, DocRefType: 1,
+		},
+	}
+	got, err := prepareDocumentItems(payload, items, routeSaleInvoice, products)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("prepared lines=%d want 3", len(got))
+	}
+	if got[0].ItemType != 1 {
+		t.Fatalf("non-set service ItemType=%d want 1", got[0].ItemType)
+	}
+	child := got[2]
+	if child.RefDocNo != "BF-SO-1" || child.RefLineNumber != 1 || child.RefRow == nil || *child.RefRow != 4 || child.DocRefType != 1 {
+		t.Fatalf("expanded set child refs not propagated: %+v", child.docItem)
+	}
+}

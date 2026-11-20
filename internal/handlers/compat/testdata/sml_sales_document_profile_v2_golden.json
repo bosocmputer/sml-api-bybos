@@ -34,8 +34,8 @@
       "detail_calc_flag": -1,
       "cancel_type": 2,
       "required_relations": ["core", "main_log", "erp_log"],
-      "forbidden_relations": ["vat", "shipment", "ap_ar", "gl"],
-      "source_update": "saleorder.used_status=1",
+      "forbidden_relations": ["vat", "shipment", "gl"],
+      "source_update": "saleorder.used_status=1,doc_success=1",
       "main_log_screen": 37,
       "main_log_menu": "",
       "erp_sections": ["screenbottom", "screendetail", "screenmore", "screentop"]
@@ -120,8 +120,8 @@
   "credit_note": {
     "detail_calc_flag": 1,
     "detail_branch_rule": "copy_source_exactly",
-    "ref_amount_authority": "source.total_value",
-    "ref_diff_authority": "source.total_value",
+    "ref_amount_authority": "source.total_amount",
+    "ref_diff_authority": "source.total_amount",
     "receivable_authority": "source.total_amount",
     "partial_return_supported": false
   },

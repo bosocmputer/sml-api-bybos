@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"net/http"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"sml-api-bybos/internal/db"
 	"sml-api-bybos/internal/middleware"
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlperiod"
 )
 
 const receiptDocTypeTransfer = 1
@@ -41,6 +44,7 @@ type receiptCandidate struct {
 	InvoiceDocDate       string  `json:"invoice_doc_date,omitempty"`
 	CustCode             string  `json:"cust_code,omitempty"`
 	InvoiceAmount        float64 `json:"invoice_amount,omitempty"`
+	ARBalance            float64 `json:"ar_balance,omitempty"`
 	AlreadyReceived      bool    `json:"already_received"`
 	ExistingReceiptDocNo string  `json:"existing_receipt_doc_no,omitempty"`
 	Status               string  `json:"status"`
@@ -66,12 +70,15 @@ type createReceiptLine struct {
 }
 
 type receiptInvoice struct {
-	OrderSN      string
-	DocNo        string
-	DocDate      time.Time
-	CustCode     string
-	TotalAmount  float64
-	ReceiptDocNo string
+	OrderSN          string
+	DocNo            string
+	DocDate          time.Time
+	CustCode         string
+	TotalAmount      float64
+	ReceiptDocNo     string
+	CreditNoteAmount float64
+	PaidAmount       float64
+	ARBalance        float64
 }
 
 type receiptPassbook struct {
@@ -102,12 +109,17 @@ func (h *ARReceiptHandler) Candidates(c *gin.Context) {
 		return
 	}
 
-	invoices, err := loadReceiptInvoices(ctx, pool, orderSNs, nil)
+	invoices, err := loadReceiptInvoices(ctx, pool, orderSNs, nil, false)
 	if err != nil {
 		api.Internal(c, "receipt_candidate_failed", "load receipt candidates failed", err.Error())
 		return
 	}
 
+	results := buildReceiptCandidates(orderSNs, invoices)
+	api.OK(c, gin.H{"items": results})
+}
+
+func buildReceiptCandidates(orderSNs []string, invoices map[string]receiptInvoice) []receiptCandidate {
 	results := make([]receiptCandidate, 0, len(orderSNs))
 	for _, orderSN := range orderSNs {
 		inv, ok := invoices[orderSN]
@@ -121,9 +133,16 @@ func (h *ARReceiptHandler) Candidates(c *gin.Context) {
 		}
 		status := "ready"
 		msg := ""
-		if inv.ReceiptDocNo != "" {
-			status = "already_received"
-			msg = "ใบขายนี้เคยถูกนำไปรับชำระแล้ว"
+		alreadyReceived := false
+		if inv.ARBalance <= 0 {
+			if inv.ReceiptDocNo != "" {
+				status = "already_received"
+				alreadyReceived = true
+				msg = "ใบขายนี้เคยถูกนำไปรับชำระแล้ว"
+			} else {
+				status = "no_balance"
+				msg = "ใบขายนี้ไม่มียอดลูกหนี้คงค้าง (อาจถูกลดหนี้หรือรับชำระครบแล้ว)"
+			}
 		}
 		results = append(results, receiptCandidate{
 			OrderSN:              orderSN,
@@ -131,13 +150,14 @@ func (h *ARReceiptHandler) Candidates(c *gin.Context) {
 			InvoiceDocDate:       inv.DocDate.Format("2006-01-02"),
 			CustCode:             inv.CustCode,
 			InvoiceAmount:        roundReceipt(inv.TotalAmount),
-			AlreadyReceived:      inv.ReceiptDocNo != "",
+			ARBalance:            roundReceipt(inv.ARBalance),
+			AlreadyReceived:      alreadyReceived,
 			ExistingReceiptDocNo: inv.ReceiptDocNo,
 			Status:               status,
 			Message:              msg,
 		})
 	}
-	api.OK(c, gin.H{"items": results})
+	return results
 }
 
 // POST /api/v1/ar/receipts
@@ -190,7 +210,8 @@ func (h *ARReceiptHandler) Create(c *gin.Context) {
 		return
 	}
 
-	api.Created(c, gin.H{
+	logStatus, logWarning := h.writeReceiptERPLog(c, req, docDate, receipt)
+	resp := gin.H{
 		"doc_no":            req.DocNo,
 		"status":            "created",
 		"invoice_count":     len(receipt.Lines),
@@ -201,7 +222,12 @@ func (h *ARReceiptHandler) Create(c *gin.Context) {
 		"expense_code":      req.ExpenseCode,
 		"trans_flag":        models.TransFlagARReceipt,
 		"trans_type":        models.TransTypeSale,
-	})
+		"log_status":        logStatus,
+	}
+	if logWarning != "" {
+		resp["log_warning"] = logWarning
+	}
+	api.Created(c, resp)
 }
 
 type preparedReceipt struct {
@@ -218,6 +244,7 @@ type preparedReceiptLine struct {
 	InvoiceDocNo  string
 	InvoiceDate   time.Time
 	InvoiceAmount float64
+	BalanceRef    float64
 	PayoutAmount  float64
 }
 
@@ -263,7 +290,29 @@ func normalizeReceiptRequest(req *createReceiptRequest) error {
 	return nil
 }
 
+func checkReceiptOpenPeriod(ctx context.Context, q smlperiod.RowQueryer, docDate time.Time) error {
+	err := smlperiod.CheckOpenPeriod(ctx, q, docDate)
+	if err == nil {
+		return nil
+	}
+	dateStr := docDate.Format("2006-01-02")
+	if errors.Is(err, smlperiod.ErrPeriodClosed) {
+		return newReceiptAppError(http.StatusConflict, "accounting_period_closed", "งวดบัญชีของวันที่เอกสารปิดแล้ว: "+dateStr, gin.H{"doc_date": dateStr})
+	}
+	if errors.Is(err, smlperiod.ErrPeriodNotOpen) {
+		return newReceiptAppError(http.StatusConflict, "accounting_period_not_open", "ไม่พบงวดบัญชีที่เปิดอยู่สำหรับวันที่เอกสาร: "+dateStr, gin.H{"doc_date": dateStr})
+	}
+	return err
+}
+
 func prepareReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest) (preparedReceipt, error) {
+	docDate, err := time.Parse("2006-01-02", req.DocDate)
+	if err != nil {
+		return preparedReceipt{}, newReceiptAppError(http.StatusBadRequest, "validation_failed", "doc_date format must be YYYY-MM-DD", nil)
+	}
+	if err := checkReceiptOpenPeriod(ctx, tx, docDate); err != nil {
+		return preparedReceipt{}, err
+	}
 	if err := ensureDocFormat(ctx, tx, req.DocFormatCode); err != nil {
 		return preparedReceipt{}, err
 	}
@@ -279,13 +328,13 @@ func prepareReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest) (p
 			invoiceNos = append(invoiceNos, line.InvoiceDocNo)
 		}
 	}
-	invoices, err := loadReceiptInvoices(ctx, tx, orderSNs, invoiceNos)
+	invoices, err := loadReceiptInvoices(ctx, tx, orderSNs, invoiceNos, true)
 	if err != nil {
 		return preparedReceipt{}, fmt.Errorf("load invoices: %w", err)
 	}
 	var out preparedReceipt
 	out.Passbook = passbook
-	for i, line := range req.Lines {
+	for _, line := range req.Lines {
 		inv, ok := invoices[line.OrderSN]
 		if !ok && line.InvoiceDocNo != "" {
 			inv, ok = invoices[line.InvoiceDocNo]
@@ -293,8 +342,11 @@ func prepareReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest) (p
 		if !ok {
 			return out, newReceiptAppError(http.StatusBadRequest, "invoice_not_found", "ไม่พบใบขาย SML ของคำสั่งซื้อ "+line.OrderSN, nil)
 		}
-		if inv.ReceiptDocNo != "" {
-			return out, newReceiptAppError(http.StatusConflict, "invoice_already_received", "ใบขาย "+inv.DocNo+" เคยรับชำระแล้วในเอกสาร "+inv.ReceiptDocNo, gin.H{"receipt_doc_no": inv.ReceiptDocNo, "invoice_doc_no": inv.DocNo, "order_sn": inv.OrderSN})
+		if inv.ARBalance <= 0 {
+			if inv.ReceiptDocNo != "" {
+				return out, newReceiptAppError(http.StatusConflict, "invoice_already_received", "ใบขาย "+inv.DocNo+" เคยรับชำระแล้วในเอกสาร "+inv.ReceiptDocNo, gin.H{"receipt_doc_no": inv.ReceiptDocNo, "invoice_doc_no": inv.DocNo, "order_sn": inv.OrderSN})
+			}
+			return out, newReceiptAppError(http.StatusConflict, "invoice_no_ar_balance", "ใบขาย "+inv.DocNo+" ไม่มียอดลูกหนี้คงค้างสำหรับรับชำระ", gin.H{"invoice_doc_no": inv.DocNo, "order_sn": inv.OrderSN, "total_amount": roundReceipt(inv.TotalAmount), "credit_note_amount": roundReceipt(inv.CreditNoteAmount), "paid_amount": roundReceipt(inv.PaidAmount)})
 		}
 		if out.CustCode == "" {
 			out.CustCode = inv.CustCode
@@ -306,23 +358,23 @@ func prepareReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest) (p
 			return out, newReceiptAppError(http.StatusBadRequest, "cust_code_mismatch", "cust_code ไม่ตรงกับใบขาย SML", gin.H{"request_cust_code": req.CustCode, "invoice_cust_code": inv.CustCode})
 		}
 		invoiceAmount := roundReceipt(inv.TotalAmount)
+		balanceAmount := roundReceipt(inv.ARBalance)
 		payout := roundReceipt(line.PayoutAmount)
-		if payout > invoiceAmount {
-			return out, newReceiptAppError(http.StatusBadRequest, "payout_exceeds_invoice", "Shopee payout มากกว่ายอดใบขาย SML รอบนี้ยังไม่รองรับ กรุณาตรวจยอดก่อนส่ง", gin.H{"order_sn": line.OrderSN, "invoice_amount": invoiceAmount, "payout_amount": payout})
+		if payout > balanceAmount {
+			return out, newReceiptAppError(http.StatusBadRequest, "payout_exceeds_invoice", "Shopee payout มากกว่ายอดลูกหนี้คงค้างของใบขาย SML รอบนี้ยังไม่รองรับ กรุณาตรวจยอดก่อนส่ง", gin.H{"order_sn": line.OrderSN, "invoice_amount": balanceAmount, "ar_balance": balanceAmount, "total_amount": invoiceAmount, "payout_amount": payout})
 		}
 		out.Lines = append(out.Lines, preparedReceiptLine{
 			OrderSN:       line.OrderSN,
 			InvoiceDocNo:  inv.DocNo,
 			InvoiceDate:   inv.DocDate,
 			InvoiceAmount: invoiceAmount,
+			BalanceRef:    balanceAmount,
 			PayoutAmount:  payout,
 		})
-		out.InvoiceAmount = roundReceipt(out.InvoiceAmount + invoiceAmount)
+		out.InvoiceAmount = roundReceipt(out.InvoiceAmount + balanceAmount)
 		out.PayoutAmount = roundReceipt(out.PayoutAmount + payout)
-		if i == len(req.Lines)-1 {
-			out.DifferenceAmount = roundReceipt(out.InvoiceAmount - out.PayoutAmount)
-		}
 	}
+	out.DifferenceAmount = roundReceipt(out.InvoiceAmount - out.PayoutAmount)
 	if out.DifferenceAmount > 0 {
 		if req.ExpenseCode == "" {
 			return out, newReceiptAppError(http.StatusBadRequest, "expense_code_required", "กรุณาเลือกค่าใช้จ่าย Shopee สำหรับส่วนต่าง", nil)
@@ -338,7 +390,7 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 	docDate, _ := time.Parse("2006-01-02", req.DocDate)
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM ap_ar_trans WHERE doc_no=$1 AND trans_flag=$2 AND last_status=0
+		SELECT 1 FROM ap_ar_trans WHERE doc_no=$1
 		UNION
 		SELECT 1 FROM cb_trans WHERE doc_no=$1 AND trans_flag=$2
 	)`, req.DocNo, models.TransFlagARReceipt).Scan(&exists); err != nil {
@@ -393,12 +445,12 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 				0,0,$7,0,0,
 				0,0,0,0,
 				0,0,$8,$9,
-				$7,0,0,$7,0,0,
-				0,0,$10,$6,NOW(),NOW()
+				$10,0,0,$10,0,0,
+				0,0,$11,$6,NOW(),NOW()
 			)`,
 			models.TransTypeSale, models.TransFlagARReceipt, docDate, req.DocNo,
 			line.InvoiceDocNo, line.InvoiceDate, line.InvoiceAmount, i,
-			models.TransFlagSaleInvoice, line.OrderSN,
+			models.TransFlagSaleInvoice, line.BalanceRef, line.OrderSN,
 		)
 		if err != nil {
 			return fmt.Errorf("insert ap_ar_trans_detail %d: %w", i, err)
@@ -422,7 +474,7 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 			0,0,0,0,
 			$7,$8,1,$9,0,0,
 			0,0,0,0,0,
-			0,$10,0,0,
+			0,0,$10,0,
 			0,0,0,NOW()
 		)`,
 		models.TransTypeSale, models.TransFlagARReceipt, docDate, req.DocNo,
@@ -433,20 +485,47 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 		return fmt.Errorf("insert cb_trans: %w", err)
 	}
 
+	cbLineNumber := 0
 	if receipt.PayoutAmount > 0 {
-		if err := insertCBDetail(ctx, tx, req, docDate, 0, receiptDocTypeTransfer, receipt.Passbook.Code, receipt.Passbook.BankCode, receipt.Passbook.BankBranch, receipt.PayoutAmount); err != nil {
+		if err := insertCBDetail(ctx, tx, req, docDate, cbLineNumber, receiptDocTypeTransfer, strings.ToUpper(strings.TrimSpace(receipt.Passbook.Code)), receipt.Passbook.BankCode, receipt.Passbook.BankBranch, receipt.PayoutAmount); err != nil {
 			return err
 		}
+		cbLineNumber++
 	}
 	if receipt.DifferenceAmount > 0 {
-		if err := insertCBDetail(ctx, tx, req, docDate, 0, receiptDocTypeExpense, req.ExpenseCode, "", "", receipt.DifferenceAmount); err != nil {
+		if err := insertCBDetail(ctx, tx, req, docDate, cbLineNumber, receiptDocTypeExpense, strings.TrimSpace(req.ExpenseCode), "", "", receipt.DifferenceAmount); err != nil {
 			return err
 		}
+		cbLineNumber++
+	}
+
+	invoiceDocNos := make([]string, 0, len(receipt.Lines))
+	seenInvoices := make(map[string]bool, len(receipt.Lines))
+	for _, line := range receipt.Lines {
+		if line.InvoiceDocNo != "" && !seenInvoices[line.InvoiceDocNo] {
+			seenInvoices[line.InvoiceDocNo] = true
+			invoiceDocNos = append(invoiceDocNos, line.InvoiceDocNo)
+		}
+	}
+	if len(invoiceDocNos) > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE ic_trans SET used_status_2 = 1 WHERE trans_flag IN (44, 46, 48) AND doc_no = ANY($1)`,
+			invoiceDocNos,
+		); err != nil {
+			return fmt.Errorf("update ic_trans used_status_2: %w", err)
+		}
+	}
+
+	if err := insertReceiptMainLog(ctx, tx, req, docDate, receipt); err != nil {
+		return err
 	}
 	return nil
 }
 
 func insertCBDetail(ctx context.Context, tx pgx.Tx, req createReceiptRequest, docDate time.Time, lineNumber, docType int, transNumber, bankCode, bankBranch string, amount float64) error {
+	if docType == receiptDocTypeTransfer {
+		transNumber = strings.ToUpper(strings.TrimSpace(transNumber))
+	}
 	var dueDate any
 	if docType == receiptDocTypeTransfer {
 		dueDate = docDate
@@ -474,32 +553,213 @@ func insertCBDetail(ctx context.Context, tx pgx.Tx, req createReceiptRequest, do
 	return nil
 }
 
+func newReceiptLogGUID() (string, error) {
+	value := make([]byte, 16)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	value[6] = (value[6] & 0x0f) | 0x40
+	value[8] = (value[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x%04x%04x%04x%012x",
+		value[0:4], value[4:6], value[6:8], value[8:10], value[10:16]), nil
+}
+
+func buildReceiptMainLogData1(req createReceiptRequest, docDate time.Time, custCode string) string {
+	thaiDate := fmt.Sprintf("%d/%d/%d", docDate.Day(), int(docDate.Month()), docDate.Year()+543)
+	xml := `<?xml version="1.0" encoding="utf-8"?><top>` +
+		`<d t=2 f=doc_date>` + thaiDate + `</d>` +
+		`<d t=1 f=doc_time>` + html.EscapeString(req.DocTime) + `</d>` +
+		`<d t=1 f=doc_no>` + html.EscapeString(req.DocNo) + `</d>` +
+		`<d t=1 f=doc_format_code>` + html.EscapeString(req.DocFormatCode) + `</d>` +
+		`<d t=1 f=cust_code>` + html.EscapeString(custCode) + `</d>` +
+		`</top>`
+	return html.EscapeString(xml)
+}
+
+func insertReceiptMainLog(ctx context.Context, tx pgx.Tx, req createReceiptRequest, docDate time.Time, receipt preparedReceipt) error {
+	guid, err := newReceiptLogGUID()
+	if err != nil {
+		return fmt.Errorf("generate receipt log guid: %w", err)
+	}
+	data1 := buildReceiptMainLogData1(req, docDate, receipt.CustCode)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO logs (
+			function_code, data1, data2, user_code, date_time, screen_code, guid,
+			doc_date, doc_no, doc_amount, function_type, computer_name, menu_name
+		)
+		SELECT 1, $1, '', 'BILLFLOW', NOW(), $2, $3, $4, $5, $6, 2, 'BILLFLOW', $7
+		WHERE NOT EXISTS (
+			SELECT 1 FROM logs WHERE doc_no=$8 AND screen_code=$9 AND function_code=1
+		)`,
+		data1, models.TransFlagARReceipt, guid, req.DocDate, req.DocNo, receipt.InvoiceAmount,
+		"BillFlow - รับชำระหนี้", req.DocNo, models.TransFlagARReceipt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert receipt main log: %w", err)
+	}
+	return nil
+}
+
+func (h *ARReceiptHandler) writeReceiptERPLog(c *gin.Context, req createReceiptRequest, docDate time.Time, receipt preparedReceipt) (string, string) {
+	tenant := strings.TrimSpace(c.GetString(middleware.TenantKey))
+	if tenant == "" {
+		return "warning", "บันทึก SML erp_logs ไม่สำเร็จ: ไม่พบ tenant ของร้าน"
+	}
+	if h.dbm == nil {
+		return "warning", "บันทึก SML erp_logs ไม่สำเร็จ: ตรวจฐานข้อมูล logs ของร้านนี้"
+	}
+	logDB := logsDBName(tenant)
+	baseCtx := context.Background()
+	if c != nil && c.Request != nil {
+		baseCtx = c.Request.Context()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+	defer cancel()
+	pool, err := h.dbm.Get(ctx, logDB)
+	if err != nil {
+		return "warning", receiptERPLogWarningMessage(logDB, err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err == nil {
+		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
+			fmt.Sprintf("%s:%d:%s", tenant, models.TransFlagARReceipt, req.DocNo))
+	}
+	status := "warning"
+	if err == nil {
+		status, err = insertReceiptERPLog(ctx, tx, req, docDate, receipt)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	} else if tx != nil {
+		_ = tx.Rollback(ctx)
+	}
+	if err != nil {
+		return "warning", receiptERPLogWarningMessage(logDB, err)
+	}
+	return status, ""
+}
+
+func insertReceiptERPLog(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, req createReceiptRequest, docDate time.Time, receipt preparedReceipt) (string, error) {
+	var exists bool
+	if err := q.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM erp_logs
+			 WHERE doc_no=$1 AND trans_flag=$2 AND function_code=1
+			   AND COALESCE(user_code,'')='BILLFLOW'
+			 LIMIT 1
+		)`, req.DocNo, models.TransFlagARReceipt).Scan(&exists); err != nil {
+		return "warning", fmt.Errorf("check duplicate erp_logs: %w", err)
+	}
+	if exists {
+		return "skipped", nil
+	}
+	_, err := q.Exec(ctx, `
+		INSERT INTO erp_logs (
+			doc_no, doc_date, doc_time, cust_code, user_code, date_time,
+			trans_flag, trans_type, computer_name, function_code, menu_name, doc_amount
+		) VALUES ($1,$2,$3,$4,'BILLFLOW',NOW(),$5,$6,'BILLFLOW',1,$7,$8)`,
+		req.DocNo, docDate, req.DocTime, receipt.CustCode,
+		models.TransFlagARReceipt, models.TransTypeSale, "BillFlow - รับชำระหนี้", receipt.InvoiceAmount,
+	)
+	if err != nil {
+		return "warning", fmt.Errorf("insert erp_logs: %w", err)
+	}
+	return "created", nil
+}
+
+func receiptERPLogWarningMessage(logDB string, err error) string {
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "does not exist"):
+		return fmt.Sprintf("บันทึก SML erp_logs ไม่สำเร็จ: ไม่พบฐานข้อมูล %s", logDB)
+	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout"):
+		return "บันทึก SML erp_logs ไม่สำเร็จ: ฐานข้อมูล logs ตอบช้าเกินกำหนด"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no route to host"):
+		return "บันทึก SML erp_logs ไม่สำเร็จ: เชื่อมต่อฐานข้อมูล logs ไม่ได้"
+	default:
+		return "บันทึก SML erp_logs ไม่สำเร็จ: ตรวจฐานข้อมูล logs ของร้านนี้"
+	}
+}
+
 func loadReceiptInvoices(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
-}, orderSNs []string, invoiceNos []string) (map[string]receiptInvoice, error) {
-	rows, err := q.Query(ctx, `
+}, orderSNs []string, invoiceNos []string, lock bool) (map[string]receiptInvoice, error) {
+	query := `
 		SELECT COALESCE(t.doc_ref,''), COALESCE(t.doc_no,''), t.doc_date, COALESCE(t.cust_code,''),
-		       COALESCE(NULLIF(t.total_amount,0), NULLIF(t.total_after_vat,0), NULLIF(t.total_value,0), 0),
+		       COALESCE(NULLIF(t.total_amount,0), NULLIF(t.total_after_vat,0), NULLIF(t.total_value,0), 0)::float8,
 		       COALESCE((
 		        SELECT d.doc_no
 		          FROM ap_ar_trans_detail d
 		         WHERE d.trans_flag=$3
 		           AND COALESCE(d.last_status,0)=0
-		           AND (d.billing_no=t.doc_no OR d.ref_doc_no=t.doc_ref)
+		           AND (d.billing_no=t.doc_no OR (COALESCE(t.doc_ref,'')<>'' AND d.ref_doc_no=t.doc_ref))
 		         ORDER BY d.roworder DESC
 		         LIMIT 1
-		       ), '')
+		       ), ''),
+		       COALESCE((
+		        SELECT SUM(COALESCE(d.sum_pay_money, 0) + COALESCE(d.lost_profit_exchange_amount, 0))
+		          FROM ap_ar_trans_detail d
+		         WHERE d.trans_flag = $3
+		           AND COALESCE(d.last_status, 0) = 0
+		           AND d.billing_no = t.doc_no
+		           AND COALESCE(d.bill_type, $1) = $1
+		       ), 0)::float8,
+		       COALESCE((
+		        SELECT SUM(COALESCE(
+		            (SELECT SUM(COALESCE(ad.sum_debt_amount, 0))
+		               FROM ap_ar_trans_detail ad
+		              WHERE ad.doc_no = cn.doc_no
+		                AND ad.trans_flag = $5
+		                AND COALESCE(ad.last_status, 0) = 0
+		                AND ad.billing_no = t.doc_no),
+		            NULLIF(cn.total_amount, 0),
+		            NULLIF(cn.total_after_vat, 0),
+		            NULLIF(cn.total_value, 0),
+		            0))
+		          FROM ic_trans cn
+		         WHERE cn.trans_flag = $5
+		           AND COALESCE(cn.last_status, 0) = 0
+		           AND COALESCE(cn.inquiry_type, 0) IN (0, 2, 4)
+		           AND (
+		             cn.doc_ref = t.doc_no
+		             OR EXISTS (
+		               SELECT 1
+		                 FROM ap_ar_trans_detail ad2
+		                WHERE ad2.doc_no = cn.doc_no
+		                  AND ad2.trans_flag = $5
+		                  AND COALESCE(ad2.last_status, 0) = 0
+		                  AND ad2.billing_no = t.doc_no
+		             )
+		             OR EXISTS (
+		               SELECT 1
+		                 FROM ic_trans_detail cd
+		                WHERE cd.doc_no = cn.doc_no
+		                  AND cd.trans_flag = $5
+		                  AND COALESCE(cd.last_status, 0) = 0
+		                  AND cd.ref_doc_no = t.doc_no
+		             )
+		           )
+		       ), 0)::float8
 		  FROM ic_trans t
 		 WHERE t.trans_flag=$1
 		   AND COALESCE(t.last_status,0)=0
+		   AND COALESCE(t.inquiry_type, 0) IN (0, 2)
 		   AND (
 		     (COALESCE(t.doc_ref,'') <> '' AND t.doc_ref = ANY($2))
 		     OR (COALESCE(t.doc_no,'') <> '' AND t.doc_no = ANY($4))
-		   )`,
+		   )`
+	if lock {
+		query += ` ORDER BY t.doc_no FOR UPDATE OF t`
+	}
+	rows, err := q.Query(ctx, query,
 		models.TransFlagSaleInvoice,
 		orderSNs,
 		models.TransFlagARReceipt,
 		invoiceNos,
+		models.TransFlagCreditNote,
 	)
 	if err != nil {
 		return nil, err
@@ -508,13 +768,17 @@ func loadReceiptInvoices(ctx context.Context, q interface {
 	out := map[string]receiptInvoice{}
 	for rows.Next() {
 		var inv receiptInvoice
-		if err := rows.Scan(&inv.OrderSN, &inv.DocNo, &inv.DocDate, &inv.CustCode, &inv.TotalAmount, &inv.ReceiptDocNo); err != nil {
+		if err := rows.Scan(&inv.OrderSN, &inv.DocNo, &inv.DocDate, &inv.CustCode, &inv.TotalAmount, &inv.ReceiptDocNo, &inv.PaidAmount, &inv.CreditNoteAmount); err != nil {
 			return nil, err
 		}
 		inv.OrderSN = strings.TrimSpace(inv.OrderSN)
 		inv.DocNo = strings.TrimSpace(inv.DocNo)
 		inv.CustCode = strings.TrimSpace(inv.CustCode)
 		inv.ReceiptDocNo = strings.TrimSpace(inv.ReceiptDocNo)
+		inv.ARBalance = roundReceipt(inv.TotalAmount - inv.CreditNoteAmount - inv.PaidAmount)
+		if inv.ARBalance < 0 {
+			inv.ARBalance = 0
+		}
 		if inv.OrderSN != "" {
 			out[inv.OrderSN] = inv
 		}
@@ -593,11 +857,9 @@ func nextReceiptDocNo(ctx context.Context, q interface {
 	rows, err := q.Query(ctx, `
 		SELECT COALESCE(doc_no, '')
 		  FROM ap_ar_trans
-		 WHERE trans_flag=$1
-		   AND COALESCE(last_status,0)=0
-		   AND doc_no LIKE $2 ESCAPE '\'
+		 WHERE doc_no LIKE $1 ESCAPE '\'
 		 ORDER BY doc_no DESC`,
-		route.transFlag, escapeSQLLike(queryPrefix)+"%",
+		escapeSQLLike(queryPrefix)+"%",
 	)
 	if err != nil {
 		return "", err
