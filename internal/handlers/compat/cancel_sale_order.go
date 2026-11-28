@@ -246,12 +246,15 @@ func normalizeCancellationProfileRequest(req *saleInvoiceCancelRequest, requireD
 	if !strings.HasPrefix(req.Remark5, "NEXFLOW|") {
 		return fmt.Errorf("remark_5 must use NEXFLOW|<channel>|<order-or-bill>")
 	}
+	if err := normalizeProfileSystemCodes(&req.CreatorCode, &req.CashierCode); err != nil {
+		return err
+	}
 	for _, field := range []struct {
 		name  string
 		value *string
 		want  string
 	}{
-		{"creator_code", &req.CreatorCode, "BILLFLOW"}, {"cashier_code", &req.CashierCode, "BILLFLOW"}, {"user_request", &req.UserRequest, "NEXFLOW"},
+		{"user_request", &req.UserRequest, "NEXFLOW"},
 	} {
 		*field.value = strings.TrimSpace(*field.value)
 		if *field.value == "" {
@@ -284,7 +287,7 @@ func saleOrderCancelProfilePayload(tenant string, src saleOrderForCancel, req sa
 		BranchCode: src.BranchCode, SaleCode: src.SaleCode, WHCode: src.WHFrom, ShelfCode: src.LocationFrom,
 		VATType: src.VATType, InquiryType: src.InquiryType, Remark: req.Remark, Remark2: req.Remark2,
 		Remark5: req.Remark5, CreatorCode: req.CreatorCode, CashierCode: req.CashierCode,
-		UserRequest: req.UserRequest, CurrencyCode: "THB", ExchangeRateDecimal: "1",
+		UserRequest: req.UserRequest, ActorEmail: req.ActorEmail, CurrencyCode: "THB", ExchangeRateDecimal: "1",
 		ShipmentApplicability: "not_applicable",
 	}
 	if cancelType == 1 {

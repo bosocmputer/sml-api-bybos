@@ -19,6 +19,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+
+	"sml-api-bybos/internal/smlactor"
 )
 
 var exactDecimalPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,15})(\.[0-9]{1,6})?$`)
@@ -29,6 +31,23 @@ func smlVATEffectivePeriod(docDate time.Time) (int, int) {
 	return int(docDate.Month()), docDate.Year() + 543
 }
 
+// normalizeProfileSystemCodes defaults creator_code / cashier_code to NEXFLOW
+// and still accepts the legacy BILLFLOW value until every Nexflow deployment
+// sends the new identity.
+func normalizeProfileSystemCodes(creatorCode, cashierCode *string) error {
+	for _, field := range []struct {
+		name  string
+		value *string
+	}{{"creator_code", creatorCode}, {"cashier_code", cashierCode}} {
+		normalized, ok := smlactor.NormalizeSystemCode(*field.value)
+		if !ok {
+			return fmt.Errorf("%s must be %s or %s for %s", field.name, smlactor.System, smlactor.LegacySystem, documentProfileV1)
+		}
+		*field.value = normalized
+	}
+	return nil
+}
+
 func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute) error {
 	if p.DocumentProfileVersion == "" {
 		return nil
@@ -37,8 +56,10 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 		route.name != routeSaleInvoiceCancel.name && route.name != routeCreditNote.name {
 		return fmt.Errorf("document_profile_version is not supported for route %s", route.name)
 	}
-	p.CreatorCode = strings.TrimSpace(p.CreatorCode)
-	p.CashierCode = strings.TrimSpace(p.CashierCode)
+	if err := normalizeProfileSystemCodes(&p.CreatorCode, &p.CashierCode); err != nil {
+		return err
+	}
+	p.ActorEmail = smlactor.SanitizeEmail(p.ActorEmail)
 	p.CurrencyCode = strings.TrimSpace(p.CurrencyCode)
 	p.UserRequest = strings.TrimSpace(p.UserRequest)
 	for _, field := range []struct {
@@ -46,8 +67,6 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 		value    *string
 		required string
 	}{
-		{"creator_code", &p.CreatorCode, "BILLFLOW"},
-		{"cashier_code", &p.CashierCode, "BILLFLOW"},
 		{"currency_code", &p.CurrencyCode, "THB"},
 		{"user_request", &p.UserRequest, "NEXFLOW"},
 	} {
@@ -473,13 +492,14 @@ func writeProfileRelations(ctx context.Context, tx pgx.Tx, p docPayload, route d
 	tag, err := tx.Exec(ctx, `INSERT INTO logs (
 		function_code,data1,data2,user_code,date_time,screen_code,guid,doc_date,doc_no,
 		doc_amount,function_type,computer_name,menu_name,doc_qty
-	) SELECT 1,$1,$2,'BILLFLOW',NOW(),$3,$4,$5,$6,$7,2,'NEXFLOW',$8,$9
+	) SELECT 1,$1,$2,$13,NOW(),$3,$4,$5,$6,$7,2,$14,$8,$9
 	WHERE NOT EXISTS (
 		SELECT 1 FROM logs WHERE doc_no=$10 AND screen_code=$11
 		  AND data2=$12 AND function_code=1
 	)`,
 		buildMainLogData1(p, route), profileMarker, route.transFlag, guid, p.DocDate, p.DocNo,
-		p.TotalAmountDecimal, menuName, docQty, p.DocNo, route.transFlag, profileMarker)
+		p.TotalAmountDecimal, menuName, docQty, p.DocNo, route.transFlag, profileMarker,
+		smlactor.MainLogUserCode(p.ActorEmail), smlactor.MainLogComputerName(p.ActorEmail))
 	if err != nil {
 		return rows, fmt.Errorf("insert main SML log profile: %w", err)
 	}

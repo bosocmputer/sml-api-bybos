@@ -106,9 +106,38 @@ func TestOpenAPISpecIsValidAndBillFlowNative(t *testing.T) {
 	}
 
 	cancellationProps := schemas["SaleInvoiceCancelRequest"].(map[string]any)["properties"].(map[string]any)
-	for _, field := range []string{"document_profile_version", "remark_2", "remark_5", "creator_code", "cashier_code", "user_request"} {
+	for _, field := range []string{"document_profile_version", "remark_2", "remark_5", "creator_code", "cashier_code", "user_request", "actor_email"} {
 		if _, ok := cancellationProps[field]; !ok {
 			t.Fatalf("SaleInvoiceCancelRequest.%s missing", field)
+		}
+	}
+
+	// Nexflow identity: creator/cashier accept NEXFLOW (default) and the
+	// legacy BILLFLOW; actor_email is optional on every SML write that logs.
+	for _, name := range []string{"SaleInvoiceRequest", "SaleOrderRequest", "SaleInvoiceCancelRequest"} {
+		schema := schemas[name].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		for _, field := range []string{"creator_code", "cashier_code"} {
+			enum, _ := props[field].(map[string]any)["enum"].([]any)
+			if len(enum) != 2 || enum[0] != "NEXFLOW" || enum[1] != "BILLFLOW" {
+				t.Fatalf("%s.%s enum = %v, want [NEXFLOW BILLFLOW]", name, field, enum)
+			}
+		}
+		assertOptionalActorEmail(t, name, schema)
+	}
+	assertOptionalActorEmail(t, "ARReceiptRequest", schemas["ARReceiptRequest"].(map[string]any))
+}
+
+func assertOptionalActorEmail(t *testing.T, name string, schema map[string]any) {
+	t.Helper()
+	actor, ok := schema["properties"].(map[string]any)["actor_email"].(map[string]any)
+	if !ok || actor["maxLength"] != float64(120) {
+		t.Fatalf("%s.actor_email missing or without maxLength 120: %v", name, actor)
+	}
+	required, _ := schema["required"].([]any)
+	for _, field := range required {
+		if field == "actor_email" {
+			t.Fatalf("%s.actor_email must stay optional", name)
 		}
 	}
 }

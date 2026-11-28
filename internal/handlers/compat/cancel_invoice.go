@@ -33,6 +33,7 @@ type saleInvoiceCancelRequest struct {
 	CreatorCode            string `json:"creator_code"`
 	CashierCode            string `json:"cashier_code"`
 	UserRequest            string `json:"user_request"`
+	ActorEmail             string `json:"actor_email,omitempty"`
 }
 
 type saleInvoiceCancelKind string
@@ -217,6 +218,7 @@ func saleInvoiceCancellationProfilePayload(tenant string, src saleInvoiceForCanc
 		CreatorCode:            req.CreatorCode,
 		CashierCode:            req.CashierCode,
 		UserRequest:            req.UserRequest,
+		ActorEmail:             req.ActorEmail,
 		CurrencyCode:           "THB",
 		ExchangeRateDecimal:    "1",
 	}

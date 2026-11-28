@@ -20,6 +20,7 @@ import (
 	"sml-api-bybos/internal/db"
 	"sml-api-bybos/internal/middleware"
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlactor"
 	"sml-api-bybos/internal/smlperiod"
 )
 
@@ -61,6 +62,7 @@ type createReceiptRequest struct {
 	PassbookCode  string              `json:"passbook_code" binding:"required"`
 	ExpenseCode   string              `json:"expense_code"`
 	Lines         []createReceiptLine `json:"lines" binding:"required,min=1"`
+	ActorEmail    string              `json:"actor_email,omitempty"`
 }
 
 type createReceiptLine struct {
@@ -423,7 +425,7 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 			0,0,NOW(),NOW(),$10,0
 		)`,
 		models.TransTypeSale, models.TransFlagARReceipt, docDate, req.DocNo, receipt.CustCode,
-		receipt.InvoiceAmount, req.DocTime, req.DocFormatCode, "BILLFLOW", req.Remark,
+		receipt.InvoiceAmount, req.DocTime, req.DocFormatCode, smlactor.System, req.Remark,
 	)
 	if err != nil {
 		return fmt.Errorf("insert ap_ar_trans: %w", err)
@@ -587,12 +589,13 @@ func insertReceiptMainLog(ctx context.Context, tx pgx.Tx, req createReceiptReque
 			function_code, data1, data2, user_code, date_time, screen_code, guid,
 			doc_date, doc_no, doc_amount, function_type, computer_name, menu_name
 		)
-		SELECT 1, $1, '', 'BILLFLOW', NOW(), $2, $3, $4, $5, $6, 2, 'BILLFLOW', $7
+		SELECT 1, $1, '', $10, NOW(), $2, $3, $4, $5, $6, 2, $11, $7
 		WHERE NOT EXISTS (
 			SELECT 1 FROM logs WHERE doc_no=$8 AND screen_code=$9 AND function_code=1
 		)`,
 		data1, models.TransFlagARReceipt, guid, req.DocDate, req.DocNo, receipt.InvoiceAmount,
 		"BillFlow - รับชำระหนี้", req.DocNo, models.TransFlagARReceipt,
+		smlactor.MainLogUserCode(req.ActorEmail), smlactor.MainLogComputerName(req.ActorEmail),
 	)
 	if err != nil {
 		return fmt.Errorf("insert receipt main log: %w", err)
@@ -648,7 +651,7 @@ func insertReceiptERPLog(ctx context.Context, q interface {
 		SELECT EXISTS(
 			SELECT 1 FROM erp_logs
 			 WHERE doc_no=$1 AND trans_flag=$2 AND function_code=1
-			   AND COALESCE(user_code,'')='BILLFLOW'
+			   AND `+smlactor.OwnedUserCodeSQL+`
 			 LIMIT 1
 		)`, req.DocNo, models.TransFlagARReceipt).Scan(&exists); err != nil {
 		return "warning", fmt.Errorf("check duplicate erp_logs: %w", err)
@@ -660,9 +663,10 @@ func insertReceiptERPLog(ctx context.Context, q interface {
 		INSERT INTO erp_logs (
 			doc_no, doc_date, doc_time, cust_code, user_code, date_time,
 			trans_flag, trans_type, computer_name, function_code, menu_name, doc_amount
-		) VALUES ($1,$2,$3,$4,'BILLFLOW',NOW(),$5,$6,'BILLFLOW',1,$7,$8)`,
+		) VALUES ($1,$2,$3,$4,$9,NOW(),$5,$6,$10,1,$7,$8)`,
 		req.DocNo, docDate, req.DocTime, receipt.CustCode,
 		models.TransFlagARReceipt, models.TransTypeSale, "BillFlow - รับชำระหนี้", receipt.InvoiceAmount,
+		smlactor.ERPLogUserCode(req.ActorEmail), smlactor.ERPLogComputerName(),
 	)
 	if err != nil {
 		return "warning", fmt.Errorf("insert erp_logs: %w", err)

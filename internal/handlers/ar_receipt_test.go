@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlactor"
 )
 
 func TestNormalizeReceiptRequestRequiresExpenseOnlyWhenProvidedLater(t *testing.T) {
@@ -196,6 +197,7 @@ func TestInsertReceiptWritesBalancedAccountingAndAuditLogs(t *testing.T) {
 		Remark:        "Shopee payout",
 		PassbookCode:  "bk-01",
 		ExpenseCode:   " EXP-01 ",
+		ActorEmail:    "very.long.operator.name@example-company.co.th",
 	}
 	invDate := time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC)
 	receipt := preparedReceipt{
@@ -322,6 +324,25 @@ func TestInsertReceiptWritesBalancedAccountingAndAuditLogs(t *testing.T) {
 	if logsInsert.args[7] != "BF-RC26050001" || logsInsert.args[8] != models.TransFlagARReceipt {
 		t.Fatalf("logs NOT EXISTS args = %#v", logsInsert.args[7:])
 	}
+	// logs.user_code is VARCHAR(35) so the actor is truncated there; the full
+	// actor survives in logs.computer_name (VARCHAR(100)).
+	if strings.Contains(logsInsert.sql, "BILLFLOW") ||
+		logsInsert.args[9] != "NEXFLOW:very.long.operator.name@exa" ||
+		logsInsert.args[10] != "NEXFLOW (very.long.operator.name@example-company.co.th)" {
+		t.Fatalf("logs identity args = %#v sql=%s", logsInsert.args[9:], logsInsert.sql)
+	}
+	if !containsArg(tx.execCalls[0].args, "NEXFLOW") || containsArg(tx.execCalls[0].args, "BILLFLOW") {
+		t.Fatalf("ap_ar_trans creator_code must be NEXFLOW: %#v", tx.execCalls[0].args)
+	}
+}
+
+func containsArg(args []any, want any) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestInsertReceiptDuplicateConflictAndExpenseOnlyLineNumber(t *testing.T) {
@@ -384,17 +405,19 @@ func TestInsertReceiptDuplicateConflictAndExpenseOnlyLineNumber(t *testing.T) {
 func TestInsertReceiptERPLogCreatesAndSkipsDuplicate(t *testing.T) {
 	docDate := time.Date(2026, 5, 26, 0, 0, 0, 0, time.UTC)
 	req := createReceiptRequest{
-		DocNo:   "BF-RC26050001",
-		DocDate: "2026-05-26",
-		DocTime: "15:10",
+		DocNo:      "BF-RC26050001",
+		DocDate:    "2026-05-26",
+		DocTime:    "15:10",
+		ActorEmail: "admin@aoy.com",
 	}
 	receipt := preparedReceipt{
 		CustCode:      "AR-001",
 		InvoiceAmount: 450.75,
 	}
 
+	var dupSQL string
 	txCreate := &receiptFakeTx{
-		queryRowFn: func(sql string, args ...any) pgx.Row { return boolRow(false) },
+		queryRowFn: func(sql string, args ...any) pgx.Row { dupSQL = sql; return boolRow(false) },
 	}
 	status, err := insertReceiptERPLog(context.Background(), txCreate, req, docDate, receipt)
 	if err != nil {
@@ -411,6 +434,12 @@ func TestInsertReceiptERPLogCreatesAndSkipsDuplicate(t *testing.T) {
 		args[4] != models.TransFlagARReceipt || args[5] != models.TransTypeSale ||
 		args[6] != "BillFlow - รับชำระหนี้" || args[7] != 450.75 {
 		t.Fatalf("erp_logs args = %#v", args)
+	}
+	if args[8] != "NEXFLOW:admin@aoy.com" || args[9] != "NEXFLOW" || strings.Contains(txCreate.execCalls[0].sql, "BILLFLOW") {
+		t.Fatalf("erp_logs identity args = %#v", args[8:])
+	}
+	if !strings.Contains(dupSQL, smlactor.OwnedUserCodeSQL) {
+		t.Fatalf("duplicate check must match BILLFLOW, NEXFLOW and NEXFLOW:%%: %s", dupSQL)
 	}
 
 	txSkip := &receiptFakeTx{

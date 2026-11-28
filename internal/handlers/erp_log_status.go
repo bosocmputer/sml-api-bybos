@@ -182,13 +182,17 @@ type erpLogRow struct {
 	dataNew      []byte
 }
 
-// paperlessLogFilter excludes rows PaperLess itself wrote through the compat
-// write path (see handlers/compat/write.go, which stamps user_code=BILLFLOW
-// or a BillFlow% menu name). Without this, PaperLess pushing a document into
-// SML would register as "a user edited this document" on the next check and
-// block the very document it just wrote.
+// paperlessLogFilter excludes rows this API itself wrote through the compat
+// write path (see handlers/compat/write.go and internal/smlactor, which stamp
+// user_code=NEXFLOW / NEXFLOW:<actor> — or the legacy BILLFLOW — with
+// computer_name=NEXFLOW, or a BillFlow% menu name). Without this, pushing a
+// document into SML would register as "a user edited this document" on the
+// next check and block the very document it just wrote.
 const paperlessLogFilter = `
 	  AND COALESCE(user_code,'') <> 'BILLFLOW'
+	  AND COALESCE(user_code,'') <> 'NEXFLOW'
+	  AND COALESCE(user_code,'') NOT LIKE 'NEXFLOW:%'
+	  AND COALESCE(computer_name,'') <> 'NEXFLOW'
 	  AND COALESCE(menu_name,'') NOT LIKE 'BillFlow%'`
 
 // logsDBName derives the audit database for a tenant. SML's convention is a

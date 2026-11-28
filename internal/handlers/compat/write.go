@@ -24,6 +24,7 @@ import (
 	"sml-api-bybos/internal/middleware"
 	"sml-api-bybos/internal/models"
 	"sml-api-bybos/internal/setproducts"
+	"sml-api-bybos/internal/smlactor"
 )
 
 const (
@@ -158,6 +159,7 @@ type docPayload struct {
 	Remark2                  string       `json:"remark_2"`
 	Remark5                  string       `json:"remark_5"`
 	UserRequest              string       `json:"user_request"`
+	ActorEmail               string       `json:"actor_email,omitempty"`
 	ExpandSetItems           bool         `json:"expand_set_items"`
 	Items                    []docItem    `json:"items"`
 	Details                  []docItem    `json:"details"`
@@ -749,7 +751,7 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 			  AND COALESCE(menu_name,'') LIKE 'BillFlow%'`
 	if p.DocumentProfileVersion == documentProfileV1 {
 		duplicateCondition = `doc_no=$1 AND trans_flag=$2 AND function_code=1
-			  AND COALESCE(user_code,'')='BILLFLOW'
+			  AND ` + smlactor.OwnedUserCodeSQL + `
 			  AND data_new IS NOT NULL AND octet_length(data_new)>0`
 	}
 	if err := pool.QueryRow(ctx, `
@@ -770,15 +772,16 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 		}
 		tag, err := pool.Exec(ctx, `
 			UPDATE erp_logs SET
-				data_new=$1, cust_code=$2, user_code='BILLFLOW', computer_name='NEXFLOW',
+				data_new=$1, cust_code=$2, user_code=$6, computer_name=$7,
 				doc_amount=$3, date_time=NOW()
 			WHERE roworder=(
 				SELECT roworder FROM erp_logs
 				 WHERE doc_no=$4 AND trans_flag=$5 AND function_code=1
-				   AND COALESCE(user_code,'')='BILLFLOW'
+				   AND `+smlactor.OwnedUserCodeSQL+`
 				 ORDER BY roworder LIMIT 1
 			) AND (data_new IS NULL OR octet_length(data_new)=0)`,
-			dataNew, p.CustCode, p.TotalAmountDecimal, p.DocNo, route.transFlag)
+			dataNew, p.CustCode, p.TotalAmountDecimal, p.DocNo, route.transFlag,
+			smlactor.ERPLogUserCode(p.ActorEmail), smlactor.ERPLogComputerName())
 		if err != nil {
 			return "warning", fmt.Errorf("update profile erp_logs: %w", err)
 		}
@@ -795,8 +798,8 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 				$6,$7,$8,$9,$10,
 				$11,$12
 			)`,
-			p.DocNo, docDate, p.DocTime, p.CustCode, "BILLFLOW",
-			route.transFlag, route.transType, "NEXFLOW", 1, profileERPLogMenu(route),
+			p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(p.ActorEmail),
+			route.transFlag, route.transType, smlactor.ERPLogComputerName(), 1, profileERPLogMenu(route),
 			p.TotalAmountDecimal, dataNew,
 		)
 		if err != nil {
@@ -814,8 +817,8 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 			$6,$7,$8,$9,$10,
 			$11
 		)`,
-		p.DocNo, docDate, p.DocTime, p.CustCode, "BILLFLOW",
-		route.transFlag, route.transType, "BILLFLOW", 1, route.menuName,
+		p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(p.ActorEmail),
+		route.transFlag, route.transType, smlactor.ERPLogComputerName(), 1, route.menuName,
 		p.TotalAmount,
 	)
 	if err != nil {

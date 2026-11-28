@@ -583,6 +583,7 @@ func TestProfileRelationsWriteVATShipmentAndMainLogInCallerTransaction(t *testin
 	p.MarketplacePhysicalGoods = true
 	p.ShipmentApplicability = "required"
 	p.Shipment = &docShipment{TransportName: "Shopee API", TransportAddress: "Synthetic address", TransportTelephone: "0000000000"}
+	p.ActorEmail = "very.long.operator.name@example-company.co.th"
 	if err := normalizeAndValidate(&p, p.Details, routeSaleInvoice); err != nil {
 		t.Fatal(err)
 	}
@@ -631,9 +632,17 @@ func TestProfileRelationsWriteVATShipmentAndMainLogInCallerTransaction(t *testin
 		t.Fatalf("shipment profile must separate INSERT and NOT EXISTS parameters: args=%d sql=%s", len(shipmentCall.args), shipmentCall.sql)
 	}
 	mainLogCall := tx.execCalls[2]
-	if len(mainLogCall.args) != 12 || !strings.Contains(mainLogCall.sql, "doc_no=$10 AND screen_code=$11") ||
-		!strings.Contains(mainLogCall.sql, "data2=$12") {
+	if len(mainLogCall.args) != 14 || !strings.Contains(mainLogCall.sql, "doc_no=$10 AND screen_code=$11") ||
+		!strings.Contains(mainLogCall.sql, "data2=$12") || strings.Contains(mainLogCall.sql, "'BILLFLOW'") {
 		t.Fatalf("main log profile must separate INSERT and NOT EXISTS parameters: args=%d sql=%s", len(mainLogCall.args), mainLogCall.sql)
+	}
+	// logs.user_code is VARCHAR(35): the actor is truncated there but kept in
+	// full in logs.computer_name (VARCHAR(100)).
+	if got := mainLogCall.args[12]; got != "NEXFLOW:very.long.operator.name@exa" {
+		t.Fatalf("main log user_code=%#v, want 35-rune NEXFLOW:<actor>", got)
+	}
+	if got := mainLogCall.args[13]; got != "NEXFLOW (very.long.operator.name@example-company.co.th)" {
+		t.Fatalf("main log computer_name=%#v, want full actor", got)
 	}
 	if !strings.Contains(mainLogCall.args[1].(string), hash) {
 		t.Fatal("main log must durably store canonical payload hash")

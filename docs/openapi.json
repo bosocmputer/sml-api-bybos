@@ -195,6 +195,12 @@
             "items": {
               "$ref": "#/components/schemas/ARReceiptLine"
             }
+          },
+          "actor_email": {
+            "type": "string",
+            "maxLength": 120,
+            "example": "admin@example.com",
+            "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."
           }
         }
       },
@@ -1315,9 +1321,10 @@
             "enum": ["required", "not_applicable"]
           },
           "shipment": {"$ref": "#/components/schemas/DocumentProfileShipment"},
-          "creator_code": {"type": "string", "enum": ["BILLFLOW"]},
-          "cashier_code": {"type": "string", "enum": ["BILLFLOW"]},
+          "creator_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
+          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
           "user_request": {"type": "string", "enum": ["NEXFLOW"]},
+          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."},
           "currency_code": {"type": "string", "enum": ["THB"]},
           "exchange_rate_decimal": {"type": "string", "enum": ["1"]},
           "doc_no": {
@@ -1497,9 +1504,10 @@
             "enum": ["required", "not_applicable"]
           },
           "shipment": {"$ref": "#/components/schemas/DocumentProfileShipment"},
-          "creator_code": {"type": "string", "enum": ["BILLFLOW"]},
-          "cashier_code": {"type": "string", "enum": ["BILLFLOW"]},
+          "creator_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
+          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
           "user_request": {"type": "string", "enum": ["NEXFLOW"]},
+          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."},
           "currency_code": {"type": "string", "enum": ["THB"]},
           "exchange_rate_decimal": {"type": "string", "enum": ["1"]},
           "doc_no": {
@@ -2102,15 +2110,25 @@
           },
           "creator_code": {
             "type": "string",
-            "example": "BILLFLOW"
+            "enum": ["NEXFLOW", "BILLFLOW"],
+            "example": "NEXFLOW",
+            "description": "Profile V1 defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."
           },
           "cashier_code": {
             "type": "string",
-            "example": "BILLFLOW"
+            "enum": ["NEXFLOW", "BILLFLOW"],
+            "example": "NEXFLOW",
+            "description": "Profile V1 defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."
           },
           "user_request": {
             "type": "string",
             "example": "NEXFLOW"
+          },
+          "actor_email": {
+            "type": "string",
+            "maxLength": 120,
+            "example": "admin@example.com",
+            "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."
           }
         }
       },
