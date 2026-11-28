@@ -63,6 +63,7 @@ type createReceiptRequest struct {
 	ExpenseCode   string              `json:"expense_code"`
 	Lines         []createReceiptLine `json:"lines" binding:"required,min=1"`
 	ActorEmail    string              `json:"actor_email,omitempty"`
+	SourceApp     string              `json:"source_app,omitempty"`
 }
 
 type createReceiptLine struct {
@@ -250,6 +251,16 @@ type preparedReceiptLine struct {
 	PayoutAmount  float64
 }
 
+// receiptMenuTitle is the SML menu title for AR receipts; menu_name is
+// written as "<APP> - รับชำระหนี้".
+const receiptMenuTitle = "รับชำระหนี้"
+
+// receiptApp is the registered source program stamped on receipt rows.
+// normalizeReceiptRequest has already rejected unregistered values.
+func receiptApp(req createReceiptRequest) string {
+	return smlactor.NormalizeApp(req.SourceApp)
+}
+
 func normalizeReceiptRequest(req *createReceiptRequest) error {
 	req.DocNo = strings.TrimSpace(req.DocNo)
 	req.DocDate = strings.TrimSpace(req.DocDate)
@@ -259,6 +270,12 @@ func normalizeReceiptRequest(req *createReceiptRequest) error {
 	req.Remark = strings.TrimSpace(req.Remark)
 	req.PassbookCode = strings.TrimSpace(req.PassbookCode)
 	req.ExpenseCode = strings.TrimSpace(req.ExpenseCode)
+	app, ok := smlactor.ResolveApp(req.SourceApp, "", "")
+	if !ok {
+		return fmt.Errorf("source_app must be one of %s", strings.Join(smlactor.AllowedApps, ", "))
+	}
+	req.SourceApp = app
+	req.ActorEmail = smlactor.SanitizeEmail(req.ActorEmail)
 	if _, err := time.Parse("2006-01-02", req.DocDate); err != nil {
 		return fmt.Errorf("doc_date format must be YYYY-MM-DD")
 	}
@@ -425,7 +442,7 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, req createReceiptRequest, rec
 			0,0,NOW(),NOW(),$10,0
 		)`,
 		models.TransTypeSale, models.TransFlagARReceipt, docDate, req.DocNo, receipt.CustCode,
-		receipt.InvoiceAmount, req.DocTime, req.DocFormatCode, smlactor.System, req.Remark,
+		receipt.InvoiceAmount, req.DocTime, req.DocFormatCode, smlactor.TruncateRunes(receiptApp(req), smlactor.MaxDocumentCodeRunes), req.Remark,
 	)
 	if err != nil {
 		return fmt.Errorf("insert ap_ar_trans: %w", err)
@@ -594,8 +611,8 @@ func insertReceiptMainLog(ctx context.Context, tx pgx.Tx, req createReceiptReque
 			SELECT 1 FROM logs WHERE doc_no=$8 AND screen_code=$9 AND function_code=1
 		)`,
 		data1, models.TransFlagARReceipt, guid, req.DocDate, req.DocNo, receipt.InvoiceAmount,
-		"BillFlow - รับชำระหนี้", req.DocNo, models.TransFlagARReceipt,
-		smlactor.MainLogUserCode(req.ActorEmail), smlactor.MainLogComputerName(req.ActorEmail),
+		smlactor.MenuName(receiptApp(req), receiptMenuTitle), req.DocNo, models.TransFlagARReceipt,
+		smlactor.MainLogUserCode(receiptApp(req), req.ActorEmail), smlactor.MainLogComputerName(receiptApp(req), req.ActorEmail),
 	)
 	if err != nil {
 		return fmt.Errorf("insert receipt main log: %w", err)
@@ -651,7 +668,7 @@ func insertReceiptERPLog(ctx context.Context, q interface {
 		SELECT EXISTS(
 			SELECT 1 FROM erp_logs
 			 WHERE doc_no=$1 AND trans_flag=$2 AND function_code=1
-			   AND `+smlactor.OwnedUserCodeSQL+`
+			   AND `+smlactor.OwnedLogRowSQL+`
 			 LIMIT 1
 		)`, req.DocNo, models.TransFlagARReceipt).Scan(&exists); err != nil {
 		return "warning", fmt.Errorf("check duplicate erp_logs: %w", err)
@@ -665,8 +682,8 @@ func insertReceiptERPLog(ctx context.Context, q interface {
 			trans_flag, trans_type, computer_name, function_code, menu_name, doc_amount
 		) VALUES ($1,$2,$3,$4,$9,NOW(),$5,$6,$10,1,$7,$8)`,
 		req.DocNo, docDate, req.DocTime, receipt.CustCode,
-		models.TransFlagARReceipt, models.TransTypeSale, "BillFlow - รับชำระหนี้", receipt.InvoiceAmount,
-		smlactor.ERPLogUserCode(req.ActorEmail), smlactor.ERPLogComputerName(),
+		models.TransFlagARReceipt, models.TransTypeSale, smlactor.MenuName(receiptApp(req), receiptMenuTitle), receipt.InvoiceAmount,
+		smlactor.ERPLogUserCode(receiptApp(req), req.ActorEmail), smlactor.ERPLogComputerName(receiptApp(req)),
 	)
 	if err != nil {
 		return "warning", fmt.Errorf("insert erp_logs: %w", err)

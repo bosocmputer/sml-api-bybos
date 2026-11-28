@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlactor"
 )
 
 func TestNormalizeAndValidateSaleInvoiceUsesDetails(t *testing.T) {
@@ -145,8 +146,9 @@ func TestDocumentRoutesUseBillFlowTransFlags(t *testing.T) {
 			if tc.route.transFlag != tc.transFlag || tc.route.transType != tc.transType || tc.route.itemKey != tc.itemKey {
 				t.Fatalf("route = %+v", tc.route)
 			}
-			if !strings.Contains(tc.route.menuName, "BillFlow") {
-				t.Fatalf("menu_name = %q, want BillFlow marker", tc.route.menuName)
+			menu := smlactor.MenuName(smlactor.System, tc.route.menuTitle)
+			if tc.route.menuTitle == "" || !strings.HasPrefix(menu, "NEXFLOW - ") || strings.Contains(tc.route.menuTitle, "BillFlow") {
+				t.Fatalf("menu_name = %q, want NEXFLOW - <Thai title>", menu)
 			}
 		})
 	}
@@ -180,8 +182,8 @@ func TestInsertERPLogWritesBillFlowAddRow(t *testing.T) {
 	if got := pool.execArgs[6]; got != models.TransTypePurchase {
 		t.Fatalf("trans_type arg = %v, want %d", got, models.TransTypePurchase)
 	}
-	if got := pool.execArgs[9]; got != routePurchaseOrder.menuName {
-		t.Fatalf("menu_name arg = %v, want %s", got, routePurchaseOrder.menuName)
+	if got := pool.execArgs[9]; got != "NEXFLOW - ใบสั่งซื้อ" {
+		t.Fatalf("menu_name arg = %v, want NEXFLOW - ใบสั่งซื้อ", got)
 	}
 }
 

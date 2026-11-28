@@ -16,6 +16,7 @@ import (
 	"sml-api-bybos/internal/api"
 	"sml-api-bybos/internal/db"
 	"sml-api-bybos/internal/middleware"
+	"sml-api-bybos/internal/smlactor"
 )
 
 // This file answers one question for PaperLess: "has anyone touched this SML
@@ -182,18 +183,17 @@ type erpLogRow struct {
 	dataNew      []byte
 }
 
-// paperlessLogFilter excludes rows this API itself wrote through the compat
-// write path (see handlers/compat/write.go and internal/smlactor, which stamp
-// user_code=NEXFLOW / NEXFLOW:<actor> — or the legacy BILLFLOW — with
-// computer_name=NEXFLOW, or a BillFlow% menu name). Without this, pushing a
-// document into SML would register as "a user edited this document" on the
-// next check and block the very document it just wrote.
-const paperlessLogFilter = `
-	  AND COALESCE(user_code,'') <> 'BILLFLOW'
-	  AND COALESCE(user_code,'') <> 'NEXFLOW'
-	  AND COALESCE(user_code,'') NOT LIKE 'NEXFLOW:%'
-	  AND COALESCE(computer_name,'') <> 'NEXFLOW'
-	  AND COALESCE(menu_name,'') NOT LIKE 'BillFlow%'`
+// paperlessLogFilter excludes rows this API itself wrote on behalf of any
+// registered source program (smlactor.AllowedApps) or the legacy BillFlow
+// identity: user_code <APP> / <APP>:<actor> / BILLFLOW, computer_name <APP>,
+// or a "<APP> - ..." / BillFlow% / Nexflow% menu name. Without this, pushing
+// a document into SML would register as "a user edited this document" on the
+// next check and block the very document it just wrote. Edits made by SML
+// staff (e.g. ADMIN on POS-01) still match none of these and are reported.
+var paperlessLogFilter = `
+	  AND NOT ` + smlactor.OwnedUserCodeSQL + `
+	  AND NOT (` + smlactor.OwnedComputerNameSQL + `)
+	  AND NOT ` + smlactor.OwnedMenuPrefixSQL
 
 // logsDBName derives the audit database for a tenant. SML's convention is a
 // sibling database suffixed _logs (drh -> drh_logs), already relied on by the

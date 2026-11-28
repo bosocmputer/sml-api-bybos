@@ -16,6 +16,7 @@ import (
 	"sml-api-bybos/internal/api"
 	"sml-api-bybos/internal/middleware"
 	"sml-api-bybos/internal/models"
+	"sml-api-bybos/internal/smlactor"
 )
 
 type saleOrderForCancel struct {
@@ -230,6 +231,12 @@ func normalizeCancellationProfileRequest(req *saleInvoiceCancelRequest, requireD
 	// back to today's date when doc_date is missing or malformed. Profile V1 is
 	// deliberately strict because its canonical hash and audit relations must
 	// all agree on the same document date.
+	app, err := resolveDocumentApp(req.SourceApp, req.UserRequest, req.CreatorCode, req.DocumentProfileVersion != "")
+	if err != nil {
+		return err
+	}
+	req.SourceApp = app
+	req.ActorEmail = smlactor.SanitizeEmail(req.ActorEmail)
 	if req.DocumentProfileVersion == "" {
 		return nil
 	}
@@ -246,25 +253,7 @@ func normalizeCancellationProfileRequest(req *saleInvoiceCancelRequest, requireD
 	if !strings.HasPrefix(req.Remark5, "NEXFLOW|") {
 		return fmt.Errorf("remark_5 must use NEXFLOW|<channel>|<order-or-bill>")
 	}
-	if err := normalizeProfileSystemCodes(&req.CreatorCode, &req.CashierCode); err != nil {
-		return err
-	}
-	for _, field := range []struct {
-		name  string
-		value *string
-		want  string
-	}{
-		{"user_request", &req.UserRequest, "NEXFLOW"},
-	} {
-		*field.value = strings.TrimSpace(*field.value)
-		if *field.value == "" {
-			*field.value = field.want
-		}
-		if *field.value != field.want {
-			return fmt.Errorf("%s must be %s for %s", field.name, field.want, documentProfileV1)
-		}
-	}
-	return nil
+	return normalizeProfileSystemCodes(app, &req.CreatorCode, &req.CashierCode, &req.UserRequest)
 }
 
 func normalizedSaleOrderCancelType(req saleInvoiceCancelRequest) (int, error) {
@@ -287,7 +276,7 @@ func saleOrderCancelProfilePayload(tenant string, src saleOrderForCancel, req sa
 		BranchCode: src.BranchCode, SaleCode: src.SaleCode, WHCode: src.WHFrom, ShelfCode: src.LocationFrom,
 		VATType: src.VATType, InquiryType: src.InquiryType, Remark: req.Remark, Remark2: req.Remark2,
 		Remark5: req.Remark5, CreatorCode: req.CreatorCode, CashierCode: req.CashierCode,
-		UserRequest: req.UserRequest, ActorEmail: req.ActorEmail, CurrencyCode: "THB", ExchangeRateDecimal: "1",
+		UserRequest: req.UserRequest, ActorEmail: req.ActorEmail, SourceApp: req.SourceApp, CurrencyCode: "THB", ExchangeRateDecimal: "1",
 		ShipmentApplicability: "not_applicable",
 	}
 	if cancelType == 1 {

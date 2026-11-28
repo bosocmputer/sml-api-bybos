@@ -3,6 +3,8 @@ package docs
 import (
 	"encoding/json"
 	"testing"
+
+	"sml-api-bybos/internal/smlactor"
 )
 
 func TestOpenAPISpecIsValidAndBillFlowNative(t *testing.T) {
@@ -112,20 +114,47 @@ func TestOpenAPISpecIsValidAndBillFlowNative(t *testing.T) {
 		}
 	}
 
-	// Nexflow identity: creator/cashier accept NEXFLOW (default) and the
-	// legacy BILLFLOW; actor_email is optional on every SML write that logs.
+	// Source-app identity: source_app enum is exactly smlactor.AllowedApps;
+	// creator/cashier/user_request also accept the legacy BILLFLOW; actor_email
+	// and source_app stay optional on every SML write that logs.
+	wantCodes := append(append([]string(nil), smlactor.AllowedApps...), smlactor.LegacySystem)
 	for _, name := range []string{"SaleInvoiceRequest", "SaleOrderRequest", "SaleInvoiceCancelRequest"} {
 		schema := schemas[name].(map[string]any)
 		props := schema["properties"].(map[string]any)
-		for _, field := range []string{"creator_code", "cashier_code"} {
-			enum, _ := props[field].(map[string]any)["enum"].([]any)
-			if len(enum) != 2 || enum[0] != "NEXFLOW" || enum[1] != "BILLFLOW" {
-				t.Fatalf("%s.%s enum = %v, want [NEXFLOW BILLFLOW]", name, field, enum)
-			}
+		for _, field := range []string{"creator_code", "cashier_code", "user_request"} {
+			assertEnum(t, name+"."+field, props[field], wantCodes)
 		}
+	}
+	for _, name := range []string{"SaleInvoiceRequest", "SaleOrderRequest", "SaleInvoiceCancelRequest", "ARReceiptRequest", "PurchaseOrderRequest"} {
+		schema := schemas[name].(map[string]any)
+		assertEnum(t, name+".source_app", schema["properties"].(map[string]any)["source_app"], smlactor.AllowedApps)
+		assertOptional(t, name, schema, "source_app")
 		assertOptionalActorEmail(t, name, schema)
 	}
-	assertOptionalActorEmail(t, "ARReceiptRequest", schemas["ARReceiptRequest"].(map[string]any))
+}
+
+func assertEnum(t *testing.T, name string, prop any, want []string) {
+	t.Helper()
+	m, _ := prop.(map[string]any)
+	enum, _ := m["enum"].([]any)
+	if len(enum) != len(want) {
+		t.Fatalf("%s enum = %v, want %v", name, enum, want)
+	}
+	for i := range want {
+		if enum[i] != want[i] {
+			t.Fatalf("%s enum = %v, want %v", name, enum, want)
+		}
+	}
+}
+
+func assertOptional(t *testing.T, name string, schema map[string]any, field string) {
+	t.Helper()
+	required, _ := schema["required"].([]any)
+	for _, f := range required {
+		if f == field {
+			t.Fatalf("%s.%s must stay optional", name, field)
+		}
+	}
 }
 
 func assertOptionalActorEmail(t *testing.T, name string, schema map[string]any) {
@@ -134,12 +163,7 @@ func assertOptionalActorEmail(t *testing.T, name string, schema map[string]any) 
 	if !ok || actor["maxLength"] != float64(120) {
 		t.Fatalf("%s.actor_email missing or without maxLength 120: %v", name, actor)
 	}
-	required, _ := schema["required"].([]any)
-	for _, field := range required {
-		if field == "actor_email" {
-			t.Fatalf("%s.actor_email must stay optional", name)
-		}
-	}
+	assertOptional(t, name, schema, "actor_email")
 }
 
 func TestSwaggerUIAssetsAreEmbedded(t *testing.T) {

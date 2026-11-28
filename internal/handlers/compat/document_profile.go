@@ -31,17 +31,54 @@ func smlVATEffectivePeriod(docDate time.Time) (int, int) {
 	return int(docDate.Month()), docDate.Year() + 543
 }
 
-// normalizeProfileSystemCodes defaults creator_code / cashier_code to NEXFLOW
-// and still accepts the legacy BILLFLOW value until every Nexflow deployment
-// sends the new identity.
-func normalizeProfileSystemCodes(creatorCode, cashierCode *string) error {
+// resolveDocumentApp picks the registered source program for a write from
+// source_app, then user_request, then creator_code (default NEXFLOW).
+//
+// An explicit source_app outside smlactor.AllowedApps is always rejected so a
+// client cannot impersonate an SML employee. For Profile V1 the identity
+// fields are also strict. Legacy (pre-Profile) payloads treat user_request /
+// creator_code as free text: an unregistered value there is never rejected and
+// never trusted as identity — the write falls back to NEXFLOW.
+func resolveDocumentApp(sourceApp, userRequest, creatorCode string, strict bool) (string, error) {
+	if strings.TrimSpace(sourceApp) != "" {
+		app, ok := smlactor.ResolveApp(sourceApp, "", "")
+		if !ok {
+			return "", fmt.Errorf("source_app must be one of %s", strings.Join(smlactor.AllowedApps, ", "))
+		}
+		return app, nil
+	}
+	if app, ok := smlactor.ResolveApp("", userRequest, creatorCode); ok {
+		return app, nil
+	}
+	if strict {
+		return "", fmt.Errorf("user_request/creator_code must be one of %s or %s for %s",
+			strings.Join(smlactor.AllowedApps, ", "), smlactor.LegacySystem, documentProfileV1)
+	}
+	return smlactor.System, nil
+}
+
+// documentApp is the source program stamped on a payload's SML log rows. It
+// never fails: anything unresolvable is written as NEXFLOW.
+func documentApp(p docPayload) string {
+	app, err := resolveDocumentApp(p.SourceApp, p.UserRequest, p.CreatorCode, false)
+	if err != nil {
+		return smlactor.System
+	}
+	return app
+}
+
+// normalizeProfileSystemCodes defaults creator_code / cashier_code /
+// user_request to the resolved source app and accepts any registered app or
+// the legacy BILLFLOW until every client sends the new identity.
+func normalizeProfileSystemCodes(app string, creatorCode, cashierCode, userRequest *string) error {
 	for _, field := range []struct {
 		name  string
 		value *string
-	}{{"creator_code", creatorCode}, {"cashier_code", cashierCode}} {
-		normalized, ok := smlactor.NormalizeSystemCode(*field.value)
+	}{{"creator_code", creatorCode}, {"cashier_code", cashierCode}, {"user_request", userRequest}} {
+		normalized, ok := smlactor.NormalizeSystemCode(*field.value, app)
 		if !ok {
-			return fmt.Errorf("%s must be %s or %s for %s", field.name, smlactor.System, smlactor.LegacySystem, documentProfileV1)
+			return fmt.Errorf("%s must be one of %s or %s for %s", field.name,
+				strings.Join(smlactor.AllowedApps, ", "), smlactor.LegacySystem, documentProfileV1)
 		}
 		*field.value = normalized
 	}
@@ -56,19 +93,22 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 		route.name != routeSaleInvoiceCancel.name && route.name != routeCreditNote.name {
 		return fmt.Errorf("document_profile_version is not supported for route %s", route.name)
 	}
-	if err := normalizeProfileSystemCodes(&p.CreatorCode, &p.CashierCode); err != nil {
+	app, err := resolveDocumentApp(p.SourceApp, p.UserRequest, p.CreatorCode, true)
+	if err != nil {
+		return err
+	}
+	p.SourceApp = app
+	if err := normalizeProfileSystemCodes(app, &p.CreatorCode, &p.CashierCode, &p.UserRequest); err != nil {
 		return err
 	}
 	p.ActorEmail = smlactor.SanitizeEmail(p.ActorEmail)
 	p.CurrencyCode = strings.TrimSpace(p.CurrencyCode)
-	p.UserRequest = strings.TrimSpace(p.UserRequest)
 	for _, field := range []struct {
 		name     string
 		value    *string
 		required string
 	}{
 		{"currency_code", &p.CurrencyCode, "THB"},
-		{"user_request", &p.UserRequest, "NEXFLOW"},
 	} {
 		if *field.value == "" {
 			*field.value = field.required
@@ -80,7 +120,6 @@ func normalizeAndValidateProfile(p *docPayload, items []docItem, route docRoute)
 	if strings.TrimSpace(p.ExchangeRateDecimal) == "" {
 		p.ExchangeRateDecimal = "1"
 	}
-	var err error
 	p.ExchangeRateDecimal, _, err = normalizeExactDecimal("exchange_rate_decimal", p.ExchangeRateDecimal, false)
 	if err != nil || p.ExchangeRateDecimal != "1" {
 		return fmt.Errorf("exchange_rate_decimal must be 1 for %s", documentProfileV1)
@@ -499,7 +538,7 @@ func writeProfileRelations(ctx context.Context, tx pgx.Tx, p docPayload, route d
 	)`,
 		buildMainLogData1(p, route), profileMarker, route.transFlag, guid, p.DocDate, p.DocNo,
 		p.TotalAmountDecimal, menuName, docQty, p.DocNo, route.transFlag, profileMarker,
-		smlactor.MainLogUserCode(p.ActorEmail), smlactor.MainLogComputerName(p.ActorEmail))
+		smlactor.MainLogUserCode(documentApp(p), p.ActorEmail), smlactor.MainLogComputerName(documentApp(p), p.ActorEmail))
 	if err != nil {
 		return rows, fmt.Errorf("insert main SML log profile: %w", err)
 	}

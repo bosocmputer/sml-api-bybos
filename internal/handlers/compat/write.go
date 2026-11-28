@@ -64,39 +64,41 @@ type docRoute struct {
 	transType int
 	itemKey   string
 	partyKind string
-	menuName  string
+	// menuTitle is the Thai SML menu title; menu_name is written as
+	// smlactor.MenuName(app, menuTitle), e.g. "NEXFLOW - ใบสั่งขาย".
+	menuTitle string
 }
 
 var (
 	routeSaleOrder = docRoute{
 		name: "saleorder", transFlag: models.TransFlagSaleOrder,
 		transType: models.TransTypeSale, itemKey: "items", partyKind: "customer",
-		menuName: "BillFlow - ใบสั่งขาย",
+		menuTitle: "ใบสั่งขาย",
 	}
 	routeSaleOrderCancel = docRoute{
 		name: "saleordercancel", transFlag: models.TransFlagSaleOrderCancel,
 		transType: models.TransTypeSale, itemKey: "details", partyKind: "customer",
-		menuName: "",
+		menuTitle: "",
 	}
 	routeSaleInvoice = docRoute{
 		name: "saleinvoice", transFlag: models.TransFlagSaleInvoice,
 		transType: models.TransTypeSale, itemKey: "details", partyKind: "customer",
-		menuName: "BillFlow - ขายสินค้าและบริการ",
+		menuTitle: "ขายสินค้าและบริการ",
 	}
 	routeSaleInvoiceCancel = docRoute{
 		name: "saleinvoicecancel", transFlag: models.TransFlagSaleInvoiceCancel,
 		transType: models.TransTypeSale, itemKey: "", partyKind: "customer",
-		menuName: "Nexflow - ยกเลิกขายสินค้าและบริการ",
+		menuTitle: "ยกเลิกขายสินค้าและบริการ",
 	}
 	routeCreditNote = docRoute{
 		name: "creditnote", transFlag: models.TransFlagCreditNote,
 		transType: models.TransTypeSale, itemKey: "details", partyKind: "customer",
-		menuName: "Nexflow - รับคืนสินค้า/ลดหนี้",
+		menuTitle: "รับคืนสินค้า/ลดหนี้",
 	}
 	routePurchaseOrder = docRoute{
 		name: "purchaseorder", transFlag: models.TransFlagPurchaseOrder,
 		transType: models.TransTypePurchase, itemKey: "items", partyKind: "supplier",
-		menuName: "BillFlow - ใบสั่งซื้อ",
+		menuTitle: "ใบสั่งซื้อ",
 	}
 )
 
@@ -160,6 +162,7 @@ type docPayload struct {
 	Remark5                  string       `json:"remark_5"`
 	UserRequest              string       `json:"user_request"`
 	ActorEmail               string       `json:"actor_email,omitempty"`
+	SourceApp                string       `json:"source_app,omitempty"`
 	ExpandSetItems           bool         `json:"expand_set_items"`
 	Items                    []docItem    `json:"items"`
 	Details                  []docItem    `json:"details"`
@@ -505,6 +508,12 @@ func normalizeAndValidate(p *docPayload, items []docItem, route docRoute) error 
 	if p.DocumentProfileVersion != "" && route.name != routeSaleInvoice.name && route.name != routeSaleOrder.name {
 		return fmt.Errorf("document_profile_version is not supported for route %s", route.name)
 	}
+	app, err := resolveDocumentApp(p.SourceApp, p.UserRequest, p.CreatorCode, p.DocumentProfileVersion != "")
+	if err != nil {
+		return err
+	}
+	p.SourceApp = app
+	p.ActorEmail = smlactor.SanitizeEmail(p.ActorEmail)
 	p.DocNo = strings.TrimSpace(p.DocNo)
 	p.DocDate = strings.TrimSpace(p.DocDate)
 	p.DocTime = strings.TrimSpace(p.DocTime)
@@ -746,12 +755,13 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 	if err != nil {
 		return "warning", fmt.Errorf("parse doc_date for erp_logs: %w", err)
 	}
+	app := documentApp(p)
 	var exists bool
 	duplicateCondition := `doc_no=$1 AND trans_flag=$2 AND function_code=1
-			  AND COALESCE(menu_name,'') LIKE 'BillFlow%'`
+			  AND ` + smlactor.OwnedLogRowSQL
 	if p.DocumentProfileVersion == documentProfileV1 {
 		duplicateCondition = `doc_no=$1 AND trans_flag=$2 AND function_code=1
-			  AND ` + smlactor.OwnedUserCodeSQL + `
+			  AND ` + smlactor.OwnedLogRowSQL + `
 			  AND data_new IS NOT NULL AND octet_length(data_new)>0`
 	}
 	if err := pool.QueryRow(ctx, `
@@ -777,11 +787,11 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 			WHERE roworder=(
 				SELECT roworder FROM erp_logs
 				 WHERE doc_no=$4 AND trans_flag=$5 AND function_code=1
-				   AND `+smlactor.OwnedUserCodeSQL+`
+				   AND `+smlactor.OwnedLogRowSQL+`
 				 ORDER BY roworder LIMIT 1
 			) AND (data_new IS NULL OR octet_length(data_new)=0)`,
 			dataNew, p.CustCode, p.TotalAmountDecimal, p.DocNo, route.transFlag,
-			smlactor.ERPLogUserCode(p.ActorEmail), smlactor.ERPLogComputerName())
+			smlactor.ERPLogUserCode(app, p.ActorEmail), smlactor.ERPLogComputerName(app))
 		if err != nil {
 			return "warning", fmt.Errorf("update profile erp_logs: %w", err)
 		}
@@ -798,8 +808,8 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 				$6,$7,$8,$9,$10,
 				$11,$12
 			)`,
-			p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(p.ActorEmail),
-			route.transFlag, route.transType, smlactor.ERPLogComputerName(), 1, profileERPLogMenu(route),
+			p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(app, p.ActorEmail),
+			route.transFlag, route.transType, smlactor.ERPLogComputerName(app), 1, profileERPLogMenu(route, app),
 			p.TotalAmountDecimal, dataNew,
 		)
 		if err != nil {
@@ -817,8 +827,8 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 			$6,$7,$8,$9,$10,
 			$11
 		)`,
-		p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(p.ActorEmail),
-		route.transFlag, route.transType, smlactor.ERPLogComputerName(), 1, route.menuName,
+		p.DocNo, docDate, p.DocTime, p.CustCode, smlactor.ERPLogUserCode(app, p.ActorEmail),
+		route.transFlag, route.transType, smlactor.ERPLogComputerName(app), 1, smlactor.MenuName(app, route.menuTitle),
 		p.TotalAmount,
 	)
 	if err != nil {
@@ -827,12 +837,12 @@ func insertERPLog(ctx context.Context, pool erpLogPool, p docPayload, route docR
 	return "created", nil
 }
 
-func profileERPLogMenu(route docRoute) string {
+func profileERPLogMenu(route docRoute, app string) string {
 	switch route.name {
 	case routeSaleOrderCancel.name, routeSaleInvoiceCancel.name, routeCreditNote.name:
 		return profileMainLogMenu(route)
 	default:
-		return route.menuName
+		return smlactor.MenuName(app, route.menuTitle)
 	}
 }
 
@@ -1692,7 +1702,7 @@ func updateERPLogCreditor(ctx context.Context, pool erpLogPool, docNo string, tr
 		UPDATE erp_logs
 		SET cust_code=$1
 		WHERE doc_no=$2 AND trans_flag=$3 AND function_code=1
-		  AND COALESCE(menu_name,'') LIKE 'BillFlow%'`,
+		  AND `+smlactor.OwnedLogRowSQL,
 		custCode, docNo, transFlag)
 	if err != nil {
 		return "warning", fmt.Errorf("update erp_logs creditor: %w", err)

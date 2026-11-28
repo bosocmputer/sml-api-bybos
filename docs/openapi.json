@@ -196,11 +196,12 @@
               "$ref": "#/components/schemas/ARReceiptLine"
             }
           },
+          "source_app": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE"], "default": "NEXFLOW", "description": "Registered source program writing into SML (default NEXFLOW). Written as erp_logs/logs user_code and computer_name and as menu_name \"<APP> - <menu>\". Values outside the allowlist are rejected with 400 so a client cannot impersonate an SML user. Legacy BILLFLOW is still accepted and written as NEXFLOW."},
           "actor_email": {
             "type": "string",
             "maxLength": 120,
             "example": "admin@example.com",
-            "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."
+            "description": "Optional operator email (or AUTO for scheduled jobs). Stamped into SML audit logs as erp_logs.user_code=<APP>:<actor> (max 100), logs.user_code=<APP>:<actor> truncated to 35, logs.computer_name=<APP> (<actor>), where <APP> is the resolved source_app. Trimmed, control characters removed, capped at 120 characters."
           }
         }
       },
@@ -1138,6 +1139,8 @@
           "items"
         ],
         "properties": {
+          "source_app": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE"], "default": "NEXFLOW", "description": "Registered source program writing into SML (default NEXFLOW). Written as erp_logs/logs user_code and computer_name and as menu_name \"<APP> - <menu>\". Values outside the allowlist are rejected with 400 so a client cannot impersonate an SML user. Legacy BILLFLOW is still accepted and written as NEXFLOW."},
+          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional operator email (or AUTO for scheduled jobs). Stamped into SML audit logs as erp_logs.user_code=<APP>:<actor> (max 100), logs.user_code=<APP>:<actor> truncated to 35, logs.computer_name=<APP> (<actor>), where <APP> is the resolved source_app. Trimmed, control characters removed, capped at 120 characters."},
           "doc_no": {
             "type": "string"
           },
@@ -1321,10 +1324,11 @@
             "enum": ["required", "not_applicable"]
           },
           "shipment": {"$ref": "#/components/schemas/DocumentProfileShipment"},
-          "creator_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
-          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
-          "user_request": {"type": "string", "enum": ["NEXFLOW"]},
-          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."},
+          "source_app": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE"], "default": "NEXFLOW", "description": "Registered source program writing into SML (default NEXFLOW). Written as erp_logs/logs user_code and computer_name and as menu_name \"<APP> - <menu>\". Values outside the allowlist are rejected with 400 so a client cannot impersonate an SML user. Legacy BILLFLOW is still accepted and written as NEXFLOW."},
+          "creator_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "user_request": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional operator email (or AUTO for scheduled jobs). Stamped into SML audit logs as erp_logs.user_code=<APP>:<actor> (max 100), logs.user_code=<APP>:<actor> truncated to 35, logs.computer_name=<APP> (<actor>), where <APP> is the resolved source_app. Trimmed, control characters removed, capped at 120 characters."},
           "currency_code": {"type": "string", "enum": ["THB"]},
           "exchange_rate_decimal": {"type": "string", "enum": ["1"]},
           "doc_no": {
@@ -1504,10 +1508,11 @@
             "enum": ["required", "not_applicable"]
           },
           "shipment": {"$ref": "#/components/schemas/DocumentProfileShipment"},
-          "creator_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
-          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."},
-          "user_request": {"type": "string", "enum": ["NEXFLOW"]},
-          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."},
+          "source_app": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE"], "default": "NEXFLOW", "description": "Registered source program writing into SML (default NEXFLOW). Written as erp_logs/logs user_code and computer_name and as menu_name \"<APP> - <menu>\". Values outside the allowlist are rejected with 400 so a client cannot impersonate an SML user. Legacy BILLFLOW is still accepted and written as NEXFLOW."},
+          "creator_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "user_request": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "default": "NEXFLOW", "description": "Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "actor_email": {"type": "string", "maxLength": 120, "example": "admin@example.com", "description": "Optional operator email (or AUTO for scheduled jobs). Stamped into SML audit logs as erp_logs.user_code=<APP>:<actor> (max 100), logs.user_code=<APP>:<actor> truncated to 35, logs.computer_name=<APP> (<actor>), where <APP> is the resolved source_app. Trimmed, control characters removed, capped at 120 characters."},
           "currency_code": {"type": "string", "enum": ["THB"]},
           "exchange_rate_decimal": {"type": "string", "enum": ["1"]},
           "doc_no": {
@@ -2108,27 +2113,15 @@
             "maxLength": 255,
             "example": "NEXFLOW|shopee_realtime|ORDER-1"
           },
-          "creator_code": {
-            "type": "string",
-            "enum": ["NEXFLOW", "BILLFLOW"],
-            "example": "NEXFLOW",
-            "description": "Profile V1 defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."
-          },
-          "cashier_code": {
-            "type": "string",
-            "enum": ["NEXFLOW", "BILLFLOW"],
-            "example": "NEXFLOW",
-            "description": "Profile V1 defaults to NEXFLOW when empty. BILLFLOW is still accepted for backward compatibility."
-          },
-          "user_request": {
-            "type": "string",
-            "example": "NEXFLOW"
-          },
+          "source_app": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE"], "default": "NEXFLOW", "description": "Registered source program writing into SML (default NEXFLOW). Written as erp_logs/logs user_code and computer_name and as menu_name \"<APP> - <menu>\". Values outside the allowlist are rejected with 400 so a client cannot impersonate an SML user. Legacy BILLFLOW is still accepted and written as NEXFLOW."},
+          "creator_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "example": "NEXFLOW", "description": "Profile V1: Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "cashier_code": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "example": "NEXFLOW", "description": "Profile V1: Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
+          "user_request": {"type": "string", "enum": ["NEXFLOW", "PAPERLESS", "KEPTOH", "ORDERONE", "BILLFLOW"], "example": "NEXFLOW", "description": "Profile V1: Defaults to the resolved source_app when empty. Any registered app or the legacy BILLFLOW is accepted; anything else is rejected with 400."},
           "actor_email": {
             "type": "string",
             "maxLength": 120,
             "example": "admin@example.com",
-            "description": "Optional Nexflow operator email (or AUTO for scheduled jobs). Stamped into SML audit logs: erp_logs.user_code=NEXFLOW:<actor> (max 100), logs.user_code=NEXFLOW:<actor> truncated to 35, logs.computer_name=NEXFLOW (<actor>). Trimmed, control characters removed, capped at 120 characters."
+            "description": "Optional operator email (or AUTO for scheduled jobs). Stamped into SML audit logs as erp_logs.user_code=<APP>:<actor> (max 100), logs.user_code=<APP>:<actor> truncated to 35, logs.computer_name=<APP> (<actor>), where <APP> is the resolved source_app. Trimmed, control characters removed, capped at 120 characters."
           }
         }
       },

@@ -318,7 +318,7 @@ func TestInsertReceiptWritesBalancedAccountingAndAuditLogs(t *testing.T) {
 	if logsInsert.args[1] != models.TransFlagARReceipt || !isHex32(logsInsert.args[2].(string)) {
 		t.Fatalf("logs screen_code/guid = %#v / %#v", logsInsert.args[1], logsInsert.args[2])
 	}
-	if logsInsert.args[3] != "2026-05-26" || logsInsert.args[4] != "BF-RC26050001" || logsInsert.args[5] != float64(500) || logsInsert.args[6] != "BillFlow - รับชำระหนี้" {
+	if logsInsert.args[3] != "2026-05-26" || logsInsert.args[4] != "BF-RC26050001" || logsInsert.args[5] != float64(500) || logsInsert.args[6] != "NEXFLOW - รับชำระหนี้" {
 		t.Fatalf("logs args = %#v", logsInsert.args)
 	}
 	if logsInsert.args[7] != "BF-RC26050001" || logsInsert.args[8] != models.TransFlagARReceipt {
@@ -432,13 +432,13 @@ func TestInsertReceiptERPLogCreatesAndSkipsDuplicate(t *testing.T) {
 	args := txCreate.execCalls[0].args
 	if args[0] != "BF-RC26050001" || args[2] != "15:10" || args[3] != "AR-001" ||
 		args[4] != models.TransFlagARReceipt || args[5] != models.TransTypeSale ||
-		args[6] != "BillFlow - รับชำระหนี้" || args[7] != 450.75 {
+		args[6] != "NEXFLOW - รับชำระหนี้" || args[7] != 450.75 {
 		t.Fatalf("erp_logs args = %#v", args)
 	}
 	if args[8] != "NEXFLOW:admin@aoy.com" || args[9] != "NEXFLOW" || strings.Contains(txCreate.execCalls[0].sql, "BILLFLOW") {
 		t.Fatalf("erp_logs identity args = %#v", args[8:])
 	}
-	if !strings.Contains(dupSQL, smlactor.OwnedUserCodeSQL) {
+	if !strings.Contains(dupSQL, smlactor.OwnedLogRowSQL) {
 		t.Fatalf("duplicate check must match BILLFLOW, NEXFLOW and NEXFLOW:%%: %s", dupSQL)
 	}
 

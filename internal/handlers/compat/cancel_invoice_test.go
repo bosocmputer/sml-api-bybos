@@ -56,7 +56,7 @@ func TestSaleOrderCancelRouteUsesVerifiedSSCContract(t *testing.T) {
 	if routeSaleOrderCancel.name != "saleordercancel" || routeSaleOrderCancel.transFlag != models.TransFlagSaleOrderCancel {
 		t.Fatalf("route=%+v", routeSaleOrderCancel)
 	}
-	if routeSaleOrderCancel.transType != models.TransTypeSale || routeSaleOrderCancel.itemKey != "details" || routeSaleOrderCancel.menuName != "" {
+	if routeSaleOrderCancel.transType != models.TransTypeSale || routeSaleOrderCancel.itemKey != "details" || routeSaleOrderCancel.menuTitle != "" {
 		t.Fatalf("route=%+v, want detail route with blank SML menu", routeSaleOrderCancel)
 	}
 }
