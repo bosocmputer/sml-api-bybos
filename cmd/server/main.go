@@ -134,6 +134,7 @@ func main() {
 	v1.POST("/ic/purchase-orders", cw.CreatePurchaseOrder)
 	v1.PATCH("/ic/purchase-orders/:doc_no/creditor", cw.UpdatePurchaseOrderCreditor)
 	v1.PATCH("/ic/purchase-orders/:doc_no/doc-ref", cw.UpdatePurchaseOrderDocRef)
+	v1.GET("/ic/products/warehouse-shelves/capability", cw.ProductWarehouseShelvesCapability)
 	v1.POST("/ic/products", cw.CreateProduct)
 
 	// Warehouses (compat read handler — not yet in dedicated handler)

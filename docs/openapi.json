@@ -247,6 +247,15 @@
             "type": "integer",
             "default": 0
           },
+          "warehouse_shelves": {
+            "type": "array",
+            "maxItems": 50,
+            "uniqueItems": true,
+            "description": "Optional active warehouse and shelf pairs. All pairs are saved in the product transaction.",
+            "items": {
+              "$ref": "#/components/schemas/ProductWarehouseShelf"
+            }
+          },
           "units": {
             "type": "array",
             "items": {
@@ -1075,8 +1084,29 @@
               "status": {
                 "type": "string",
                 "example": "created"
+              },
+              "warehouse_shelves": {
+                "type": "array",
+                "description": "Confirmed pairs when requested.",
+                "items": {
+                  "$ref": "#/components/schemas/ProductWarehouseShelf"
+                }
               }
             }
+          }
+        }
+      },
+      "ProductWarehouseShelf": {
+        "type": "object",
+        "required": ["wh_code", "shelf_code"],
+        "properties": {
+          "wh_code": {
+            "type": "string",
+            "example": "ST01"
+          },
+          "shelf_code": {
+            "type": "string",
+            "example": "LC01"
           }
         }
       },
@@ -3751,6 +3781,22 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ic/products/warehouse-shelves/capability": {
+      "get": {
+        "tags": ["Products"],
+        "summary": "Check support for warehouse and shelf pairs on product creation",
+        "responses": {
+          "200": {
+            "description": "The gateway supports warehouse_shelves on product creation",
+            "content": {
+              "application/json": {
+                "example": {"success": true, "data": {"warehouse_shelves": true}}
               }
             }
           }

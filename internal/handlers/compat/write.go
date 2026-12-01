@@ -262,24 +262,61 @@ type createProductPriceFormula struct {
 	PriceCurrency int    `json:"price_currency"`
 }
 
+type productWarehouseShelf struct {
+	WHCode    string `json:"wh_code"`
+	ShelfCode string `json:"shelf_code"`
+}
+
+const maxProductWarehouseShelves = 50
+
+func parseProductWarehouseShelves(raw json.RawMessage) ([]productWarehouseShelf, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var pairs []productWarehouseShelf
+	if err := json.Unmarshal(raw, &pairs); err != nil || pairs == nil {
+		return nil, fmt.Errorf("warehouse_shelves must be an array of warehouse and shelf codes")
+	}
+	if len(pairs) > maxProductWarehouseShelves {
+		return nil, fmt.Errorf("warehouse_shelves supports at most %d pairs", maxProductWarehouseShelves)
+	}
+	seen := make(map[productWarehouseShelf]struct{}, len(pairs))
+	for i, pair := range pairs {
+		pair.WHCode = strings.TrimSpace(pair.WHCode)
+		pair.ShelfCode = strings.TrimSpace(pair.ShelfCode)
+		for _, code := range []string{pair.WHCode, pair.ShelfCode} {
+			if code == "" || utf8.RuneCountInString(code) > 100 || strings.IndexFunc(code, unicode.IsControl) >= 0 {
+				return nil, fmt.Errorf("warehouse_shelves[%d] requires valid wh_code and shelf_code", i)
+			}
+		}
+		if _, exists := seen[pair]; exists {
+			return nil, fmt.Errorf("warehouse_shelves[%d] duplicates another warehouse and shelf pair", i)
+		}
+		seen[pair] = struct{}{}
+		pairs[i] = pair
+	}
+	return pairs, nil
+}
+
 type createProductPayload struct {
-	Code          string                      `json:"code"`
-	Name          string                      `json:"name"`
-	NameEng       string                      `json:"name_eng"`
-	NameEng2      string                      `json:"name_eng_2"`
-	TaxType       int                         `json:"tax_type"`
-	ItemType      int                         `json:"item_type"`
-	UnitType      int                         `json:"unit_type"`
-	UnitCost      string                      `json:"unit_cost"`
-	UnitStandard  string                      `json:"unit_standard"`
-	ItemCategory  string                      `json:"item_category"`
-	CategoryName  string                      `json:"category_name"`
-	GroupMain     string                      `json:"group_main"`
-	GroupMainName string                      `json:"group_main_name"`
-	GroupSub      string                      `json:"group_sub"`
-	PurchasePoint int                         `json:"purchase_point"`
-	Units         []createProductUnit         `json:"units"`
-	PriceFormulas []createProductPriceFormula `json:"price_formulas"`
+	Code             string                      `json:"code"`
+	Name             string                      `json:"name"`
+	NameEng          string                      `json:"name_eng"`
+	NameEng2         string                      `json:"name_eng_2"`
+	TaxType          int                         `json:"tax_type"`
+	ItemType         int                         `json:"item_type"`
+	UnitType         int                         `json:"unit_type"`
+	UnitCost         string                      `json:"unit_cost"`
+	UnitStandard     string                      `json:"unit_standard"`
+	ItemCategory     string                      `json:"item_category"`
+	CategoryName     string                      `json:"category_name"`
+	GroupMain        string                      `json:"group_main"`
+	GroupMainName    string                      `json:"group_main_name"`
+	GroupSub         string                      `json:"group_sub"`
+	PurchasePoint    int                         `json:"purchase_point"`
+	Units            []createProductUnit         `json:"units"`
+	PriceFormulas    []createProductPriceFormula `json:"price_formulas"`
+	WarehouseShelves json.RawMessage             `json:"warehouse_shelves"`
 }
 
 func (h *WriteHandler) CreateSaleOrder(c *gin.Context) {
@@ -1841,7 +1878,12 @@ func normalizeInsertedDocument(ctx context.Context, tx pgx.Tx, docNo string, tra
 	return nil
 }
 
+func (h *WriteHandler) ProductWarehouseShelvesCapability(c *gin.Context) {
+	api.OK(c, gin.H{"warehouse_shelves": true})
+}
+
 func (h *WriteHandler) CreateProduct(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	var p createProductPayload
 	if err := c.ShouldBindJSON(&p); err != nil {
 		api.BadRequest(c, "invalid_json", "invalid request body", err.Error())
@@ -1859,6 +1901,12 @@ func (h *WriteHandler) CreateProduct(c *gin.Context) {
 	}
 	if unit == "" {
 		api.BadRequest(c, "validation_failed", "unit_standard or unit_cost is required", nil)
+		return
+	}
+
+	pairs, err := parseProductWarehouseShelves(p.WarehouseShelves)
+	if err != nil {
+		api.BadRequest(c, "invalid_product_warehouse_shelves", err.Error(), nil)
 		return
 	}
 
@@ -1942,11 +1990,43 @@ func (h *WriteHandler) CreateProduct(c *gin.Context) {
 		}
 	}
 
+	for _, pair := range pairs {
+		var actual productWarehouseShelf
+		var status int
+		var zeroPoints bool
+		// Copy only an exact, active pair from this tenant's master records.
+		err := tx.QueryRow(ctx, `
+			INSERT INTO public.ic_wh_shelf (ic_code, wh_code, shelf_code, status, min_point, max_point)
+			SELECT $1, w.code, s.code, 1, 0, 0
+			FROM public.ic_warehouse w
+			JOIN public.ic_shelf s ON s.whcode COLLATE "C" = w.code COLLATE "C"
+			WHERE w.code COLLATE "C" = $2 AND s.code COLLATE "C" = $3
+			  AND COALESCE(w.status,0)=0 AND COALESCE(s.status,0)=0
+			LIMIT 1
+			RETURNING wh_code, shelf_code, status, min_point=0 AND max_point=0`,
+			p.Code, pair.WHCode, pair.ShelfCode).Scan(&actual.WHCode, &actual.ShelfCode, &status, &zeroPoints)
+		if errors.Is(err, pgx.ErrNoRows) {
+			api.BadRequest(c, "product_warehouse_shelf_not_found",
+				fmt.Sprintf("could not assign active warehouse/shelf pair: %s / %s", pair.WHCode, pair.ShelfCode), nil)
+			return
+		}
+		if err != nil || actual != pair || status != 1 || !zeroPoints {
+			h.log.Error("insert product warehouse/shelf", zap.Error(err), zap.String("product_code", p.Code),
+				zap.String("warehouse", pair.WHCode), zap.String("shelf", pair.ShelfCode))
+			api.Internal(c, "product_warehouse_shelf_insert_failed", "save product warehouse and shelf failed", nil)
+			return
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		api.Internal(c, "commit_failed", "commit product failed", err.Error())
 		return
 	}
-	api.Created(c, gin.H{"code": p.Code, "status": "created"})
+	data := gin.H{"code": p.Code, "status": "created"}
+	if len(pairs) != 0 {
+		data["warehouse_shelves"] = pairs
+	}
+	api.Created(c, data)
 }
 
 type appError struct {
